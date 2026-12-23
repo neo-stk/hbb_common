@@ -428,6 +428,8 @@ message FileAction {
     FileTransferSendConfirmRequest send_confirm = 9;
     FileRename rename = 10;
     ReadEmptyDirs read_empty_dirs = 11;
+    // NeoDesk: the side that writes a file asks for the hash of its start
+    FileTransferHashRequest nd_content_hash = 1001;
   }
 }
 
@@ -441,6 +443,8 @@ message FileResponse {
     FileTransferDone done = 4;
     FileTransferDigest digest = 5;
     ReadEmptyDirsResponse empty_dirs = 6;
+    // NeoDesk: the answer to FileAction.nd_content_hash
+    FileTransferHash nd_content_hash = 1001;
   }
 }
 
@@ -456,6 +460,24 @@ message FileTransferDigest {
                                // `is_resume` can let the controlled side know whether to check the `.digest` file.
                                // When `is_resume` is false, `.digest` exists, the same file does not exist,
                                // the controlled side should not check `.digest`, it should confirm with a new transfer request.
+  // NeoDesk: the side that reads the file answers a FileTransferHashRequest
+  // for it. Without it the size and the time alone decide.
+  bool nd_content_hash = 1001;
+}
+
+// NeoDesk: asks for the SHA-256 of the first `size` bytes of the file that
+// waits for its confirmation.
+message FileTransferHashRequest {
+  int32 id = 1;
+  sint32 file_num = 2;
+  uint64 size = 3;
+}
+
+message FileTransferHash {
+  int32 id = 1;
+  sint32 file_num = 2;
+  uint64 size = 3;
+  bytes sha256 = 4; // empty when the side that reads the file has no answer
 }
 
 message FileTransferBlock {
