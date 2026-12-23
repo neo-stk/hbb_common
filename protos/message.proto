@@ -42,6 +42,9 @@ message IdPk {
   // Newest key exchange version the signer speaks; absent, i.e. 0, is the original scheme.
   // Inside the signed identity so a rendezvous or relay cannot lower it.
   uint32 kx_version = 4;
+  // NeoDesk: the signer's hybrid key for this connection, which offers key exchange version 2
+  // (kx2.rs). kx_version stays RustDesk's number.
+  bytes nd_kem_pk = 1001;
 }
 
 message DisplayInfo {
@@ -746,6 +749,9 @@ message PublicKey {
   // The key exchange version the controller picked, the highest both sides speak; absent,
   // i.e. 0, is the original scheme.
   uint32 kx_version = 3;
+  // NeoDesk: the ciphertext for IdPk.nd_kem_pk, which runs version 2. The fields above are
+  // empty then.
+  bytes nd_kem_ct = 1001;
 }
 
 message SignedId { bytes id = 1; }

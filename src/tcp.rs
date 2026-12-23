@@ -301,6 +301,10 @@ impl FramedStream {
         Ok(())
     }
 
+    pub fn set_session_keys(&mut self, keys: crate::kx2::SessionKeys) {
+        self.2 = Some(Encrypt::new_pair(keys));
+    }
+
     fn get_nonce(seqnum: u64) -> Nonce {
         let mut nonce = Nonce([0u8; secretbox::NONCEBYTES]);
         nonce.0[..std::mem::size_of_val(&seqnum)].copy_from_slice(&seqnum.to_le_bytes());
@@ -409,6 +413,11 @@ impl Encrypt {
         } else {
             Self(responder, 0, 0, Some(initiator))
         })
+    }
+
+    /// Version 2 (kx2.rs), whose keys are ready to use.
+    pub fn new_pair(keys: crate::kx2::SessionKeys) -> Self {
+        Self(keys.send, 0, 0, Some(keys.recv))
     }
 
     fn derive_subkey(key: &Key, direction: u8, t: &KxTranscript) -> ResultType<Key> {
