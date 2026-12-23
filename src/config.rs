@@ -18,6 +18,7 @@ use serde_derive::{Deserialize, Serialize};
 use serde_json;
 use sodiumoxide::base64;
 use sodiumoxide::crypto::sign;
+use zeroize::Zeroizing;
 
 mod permanent_password;
 pub mod app_rename;
@@ -1800,7 +1801,7 @@ impl Config {
             if let Some((_, key)) = cached.as_ref().filter(|(of, _)| of == text) {
                 return Some(key.clone());
             }
-            let stored = base64::decode(text, base64::Variant::Original).ok()?;
+            let stored = Zeroizing::new(base64::decode(text, base64::Variant::Original).ok()?);
             match crate::hybrid::PrivateKey::from_stored(&stored) {
                 Ok(key) => {
                     let key = Arc::new(key);

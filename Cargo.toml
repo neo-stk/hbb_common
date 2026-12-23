@@ -61,6 +61,7 @@ tokio-rustls = { version = "0.26", features = [
     "aws_lc_rs",
 ], default-features = false }
 # The crypto below rustls, and ML-KEM (kem::ML_KEM_768)
+zeroize = "1"
 aws-lc-rs = { version = "1.18", features = ["aws-lc-sys", "prebuilt-nasm"], default-features = false }
 tokio-native-tls = "0.3"
 # Fork of v0.26.2: upstream's WebSocketStream exposes get_config but no set_config, so a
