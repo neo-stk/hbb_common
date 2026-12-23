@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -18,6 +18,7 @@ use serde_derive::{Deserialize, Serialize};
 use serde_json;
 use sodiumoxide::base64;
 use sodiumoxide::crypto::sign;
+use zeroize::Zeroizing;
 
 mod permanent_password;
 pub mod app_rename;
@@ -77,6 +78,8 @@ lazy_static::lazy_static! {
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
     pub static ref APP_NAME: RwLock<String> = RwLock::new("NeoDesk Desktop".to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
+    /// The key read from the stored text beside it.
+    static ref PACKET_KEY: Mutex<Option<(String, Arc<crate::hybrid::PrivateKey>)>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
     pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
@@ -373,6 +376,14 @@ pub struct Config {
     salt: String,
     #[serde(default, deserialize_with = "deserialize_keypair")]
     key_pair: KeyPair, // sk, pk
+    /// The hybrid key that packets for this device are sealed to, as
+    /// [`Config::packet_key`] stores it. A secret like the key pair.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    packet_key: String,
     #[serde(default, deserialize_with = "deserialize_bool")]
     key_confirmed: bool,
     #[serde(default, deserialize_with = "deserialize_hashmap_string_bool")]
@@ -1031,6 +1042,7 @@ impl Config {
         if !Self::holds_secrets() || Self::secrets_in_memory() {
             // Copies an older version stored stay in the file until migration
             config.key_pair = Default::default();
+            config.packet_key.clear();
             config.password.clear();
         }
         let mut store = false;
@@ -1155,6 +1167,9 @@ impl Config {
                 // its config. A config without a key pair must not write it away.
                 config.key_pair = Config::load_::<Config>("").key_pair;
             }
+            if config.packet_key.is_empty() {
+                config.packet_key = Config::load_::<Config>("").packet_key;
+            }
             if !config.password.is_empty()
                 && decode_permanent_password_h1_from_storage(&config.password).is_none()
             {
@@ -1170,6 +1185,7 @@ impl Config {
             // the password's salt (L442)
             let stored = Config::load_::<Config>("");
             config.key_pair = stored.key_pair;
+            config.packet_key = stored.packet_key;
             config.password = stored.password;
             config.salt = stored.salt;
         }
@@ -1699,6 +1715,7 @@ impl Config {
         if !holds {
             let mut config = CONFIG.write().unwrap();
             config.key_pair = Default::default();
+            config.packet_key.clear();
             config.password.clear();
             drop(config);
             let mut config2 = CONFIG2.write().unwrap();
@@ -1717,6 +1734,7 @@ impl Config {
         *KEY_PAIR.lock().unwrap() = None;
         let mut config = CONFIG.write().unwrap();
         config.key_pair = Default::default();
+        config.packet_key.clear();
         config.password.clear();
         drop(config);
         let mut config2 = CONFIG2.write().unwrap();
@@ -1748,6 +1766,8 @@ impl Config {
         if key.0.is_empty() {
             return None;
         }
+        // The host gets it with the config; without one it still runs
+        let _ = Self::packet_key();
         let mut config = CONFIG.write().unwrap();
         let stored = Self::load_::<Config>("");
         if stored.key_pair != key || config.key_pair != key {
@@ -1760,6 +1780,69 @@ impl Config {
             }
         }
         Some(config.clone())
+    }
+
+    /// The hybrid key that saved sign-ins and device passwords for this
+    /// device are sealed to. The process that holds the device's secrets makes
+    /// it on first use and stores it next to the key pair; a host that has its
+    /// secrets from the root service only gets it from there. None anywhere
+    /// else.
+    pub fn packet_key() -> Option<Arc<crate::hybrid::PrivateKey>> {
+        if !Self::holds_secrets() {
+            return None;
+        }
+        // Loaded first: loading may decrypt, which takes other locks
+        let mut text = CONFIG.read().unwrap().packet_key.clone();
+        let mut cached = PACKET_KEY.lock().unwrap();
+        let mut read = |text: &str| -> Option<Arc<crate::hybrid::PrivateKey>> {
+            if text.is_empty() {
+                return None;
+            }
+            if let Some((_, key)) = cached.as_ref().filter(|(of, _)| of == text) {
+                return Some(key.clone());
+            }
+            let stored = Zeroizing::new(base64::decode(text, base64::Variant::Original).ok()?);
+            match crate::hybrid::PrivateKey::from_stored(&stored) {
+                Ok(key) => {
+                    let key = Arc::new(key);
+                    *cached = Some((text.to_owned(), key.clone()));
+                    Some(key)
+                }
+                Err(err) => {
+                    log::warn!("The stored key for packets is not usable: {err}");
+                    None
+                }
+            }
+        };
+        if let Some(key) = read(&text) {
+            return Some(key);
+        }
+        if Self::secrets_in_memory() {
+            return None;
+        }
+        // Another process of this client may have made one since
+        text = Config::load_::<Config>("").packet_key;
+        let key = match read(&text) {
+            Some(key) => key,
+            None => {
+                let key = crate::hybrid::PrivateKey::generate()
+                    .and_then(|key| Ok((base64::encode(key.to_stored()?, base64::Variant::Original), key)));
+                match key {
+                    Ok((stored, key)) => {
+                        text = stored;
+                        read(&text).unwrap_or_else(|| Arc::new(key))
+                    }
+                    Err(err) => {
+                        log::error!("No key for packets: {err}");
+                        return None;
+                    }
+                }
+            }
+        };
+        let mut config = CONFIG.write().unwrap();
+        config.packet_key = text;
+        config.store();
+        Some(key)
     }
 
     /// The holder's public key, for a process that does not hold the key.
@@ -1838,10 +1921,14 @@ impl Config {
         let config_removed = {
             let _config = CONFIG.write().unwrap();
             strip_profile_file::<Config>(config, |stored| {
-                if stored.key_pair == KeyPair::default() && stored.password.is_empty() {
+                if stored.key_pair == KeyPair::default()
+                    && stored.password.is_empty()
+                    && stored.packet_key.is_empty()
+                {
                     return false;
                 }
                 stored.key_pair = Default::default();
+                stored.packet_key.clear();
                 stored.password.clear();
                 true
             })
@@ -1954,6 +2041,7 @@ impl Config {
     pub fn get_for_other_process() -> Config {
         let mut config = Self::get();
         config.key_pair = Default::default();
+        config.packet_key.clear();
         config.password.clear();
         config
     }
@@ -1964,6 +2052,7 @@ impl Config {
     pub fn set_from_other_process(mut cfg: Config) -> bool {
         let own = CONFIG.read().unwrap();
         cfg.key_pair = own.key_pair.clone();
+        cfg.packet_key = own.packet_key.clone();
         cfg.password = own.password.clone();
         cfg.salt = own.salt.clone();
         drop(own);
@@ -2009,6 +2098,7 @@ impl Config {
         let adopt = Self::holds_secrets() && Self::get_existing_key_pair().is_none();
         if !adopt {
             cfg.key_pair = Self::get_existing_key_pair().unwrap_or_default();
+            cfg.packet_key = CONFIG.read().unwrap().packet_key.clone();
         }
         Self::set(cfg)
     }
@@ -2606,6 +2696,7 @@ impl Config {
     pub fn set(mut cfg: Config) -> bool {
         if !Self::holds_secrets() {
             cfg.key_pair = Default::default();
+            cfg.packet_key.clear();
             cfg.password.clear();
         }
         let mut lock = CONFIG.write().unwrap();
@@ -6004,6 +6095,97 @@ pub(crate) mod tests {
         sent.key_pair = first.clone();
         Config::set_from_user_server(sent);
         assert!(stored_key_pair() == first);
+    }
+
+    /// Empties the cached key for packets.
+    fn forget_packet_key() {
+        *PACKET_KEY.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn test_the_key_for_packets_stays_with_the_devices_secrets() {
+        let _guard = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::holding(test_key_pair());
+        let _holder_guard = SecretsHolderGuard;
+        Config::store_(&Config::default(), "");
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+        let public = || Config::packet_key().map(|key| key.public_key().to_vec());
+        forget_packet_key();
+
+        let first = public().unwrap();
+        let in_file = || Config::load_::<Config>("").packet_key;
+        assert!(!in_file().is_empty());
+        // The next start reads the same one
+        forget_packet_key();
+        *CONFIG.write().unwrap() = Config::load();
+        assert_eq!(public(), Some(first.clone()));
+
+        // No other process gets it or changes it
+        assert!(Config::get_for_other_process().packet_key.is_empty());
+        let mut planted = Config::get();
+        planted.packet_key = "planted".to_owned();
+        planted.key_confirmed = true;
+        Config::set_from_other_process(planted.clone());
+        Config::set_from_user_server(planted);
+        assert_eq!(public(), Some(first.clone()));
+
+        // A config without it does not write it away
+        CONFIG.write().unwrap().packet_key.clear();
+        Config::set_key_confirmed(false);
+        assert!(!in_file().is_empty());
+        assert_eq!(public(), Some(first.clone()));
+
+        // A damaged one is replaced, and the new one stays
+        CONFIG.write().unwrap().packet_key = "AAAA".to_owned();
+        Config::store_(&Config { packet_key: "AAAA".to_owned(), ..Default::default() }, "");
+        let second = public().unwrap();
+        assert!(second != first);
+        assert_eq!(public(), Some(second));
+
+        // The person's window has none and leaves the file alone
+        let before = in_file();
+        Config::set_holds_secrets(false);
+        assert!(Config::packet_key().is_none());
+        Config::set_key_confirmed(true);
+        assert_eq!(in_file(), before);
+        assert!(Config::remove_secrets_from_files());
+        assert!(in_file().is_empty());
+    }
+
+    #[test]
+    fn test_a_session_host_gets_the_key_for_packets_from_the_service() {
+        let _guard = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::holding(test_key_pair());
+        struct ClearMemoryMode;
+        impl Drop for ClearMemoryMode {
+            fn drop(&mut self) {
+                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _mode = ClearMemoryMode;
+        Config::store_(&Config::default(), "");
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+        forget_packet_key();
+        let config = Config::get_service_config().unwrap();
+        let own = Config::packet_key().unwrap().public_key().to_vec();
+
+        Config::store_(&Config::default(), "");
+        forget_packet_key();
+        Config::hold_service_secrets_in_memory();
+        assert!(Config::packet_key().is_none(), "the host made its own");
+        // A service of an older version sends none, and the host makes none
+        let older = Config { packet_key: String::new(), ..config.clone() };
+        assert!(Config::set_service_config(older, Config2::default()));
+        assert!(Config::packet_key().is_none());
+        assert!(Config::set_service_config(config, Config2::default()));
+        assert_eq!(Config::packet_key().unwrap().public_key(), own);
+        assert!(Config::load_::<Config>("").packet_key.is_empty(), "it is in the person's file");
     }
 
     /// A profile's config files from a portable run, with times that an

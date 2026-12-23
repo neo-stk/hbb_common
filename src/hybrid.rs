@@ -22,6 +22,7 @@ use sodiumoxide::{
     utils::{memcmp, memzero},
 };
 use std::convert::TryInto;
+use zeroize::Zeroizing;
 
 const KEM_PUBLIC_KEY_SIZE: usize = 1184;
 const KEM_PRIVATE_KEY_SIZE: usize = 2400;
@@ -94,10 +95,10 @@ impl PrivateKey {
 
     /// The key to store: [`STORED_FORMAT`], the expanded ML-KEM key of FIPS
     /// 203 and the X25519 key. aws-lc can't read a seed back, so it isn't the
-    /// 32 bytes the server stores.
-    pub fn to_stored(&self) -> ResultType<Vec<u8>> {
+    /// 32 bytes the server stores. The copy is wiped when it is dropped.
+    pub fn to_stored(&self) -> ResultType<Zeroizing<Vec<u8>>> {
         let kem = self.kem.key_bytes().map_err(|_| anyhow!("no ML-KEM key"))?;
-        Ok([&[STORED_FORMAT][..], kem.as_ref(), &self.x25519.0].concat())
+        Ok(Zeroizing::new([&[STORED_FORMAT][..], kem.as_ref(), &self.x25519.0].concat()))
     }
 
     /// The key [`PrivateKey::to_stored`] gave.
