@@ -225,6 +225,9 @@ message KeyExchange {
   // Server signature of KX_PARAMS_DOMAIN followed by KxParams. Bit 255 of the signed X25519
   // public key requires this field; legacy keys leave it clear.
   bytes signed_params = 3;
+  // NeoDesk: the client's ciphertext for KxParams.nd_kem_pk, which runs version 2 (kx2.rs).
+  // keys and version are empty then.
+  bytes nd_kem_ct = 1001;
 }
 
 // Signed by the server beside its ephemeral public key: that key as it went out, so the signature
@@ -232,6 +235,8 @@ message KeyExchange {
 message KxParams {
   bytes pk = 1;
   uint32 version = 2;
+  // NeoDesk: the server's hybrid key for this connection, which offers version 2 (kx2.rs).
+  bytes nd_kem_pk = 1001;
 }
 
 message HealthCheck {

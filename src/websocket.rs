@@ -269,6 +269,11 @@ impl WsFramedStream {
     }
 
     #[inline]
+    pub fn set_session_keys(&mut self, keys: crate::kx2::SessionKeys) {
+        self.encrypt = Some(Encrypt::new_pair(keys));
+    }
+
+    #[inline]
     pub fn is_secured(&self) -> bool {
         self.encrypt.is_some()
     }

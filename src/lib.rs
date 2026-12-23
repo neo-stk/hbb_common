@@ -68,6 +68,8 @@ pub mod webrtc;
 pub use rustls_platform_verifier;
 pub use stream::Stream;
 pub use whoami;
+pub mod hybrid;
+pub mod kx2;
 pub mod tls;
 pub mod verifier;
 pub use async_recursion;

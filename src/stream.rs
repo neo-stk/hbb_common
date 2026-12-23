@@ -102,6 +102,18 @@ impl Stream {
         }
     }
 
+    /// The keys of key exchange version 2 (kx2.rs).
+    #[inline]
+    pub fn set_session_keys(&mut self, keys: crate::kx2::SessionKeys) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(_) => bail!("key exchange version 2 does not apply to WebRTC"),
+            Stream::WebSocket(s) => s.set_session_keys(keys),
+            Stream::Tcp(s) => s.set_session_keys(keys),
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn is_secured(&self) -> bool {
         match self {
