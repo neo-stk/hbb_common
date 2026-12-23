@@ -22,6 +22,9 @@ use crate::{
     config::Config,
 };
 
+mod content_check;
+pub use content_check::WriteCheck;
+
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
 
 pub fn get_next_job_id() -> i32 {
@@ -414,6 +417,8 @@ pub struct TransferJob {
     default_overwrite_strategy: Option<bool>,
     #[serde(skip_serializing)]
     digest: FileDigest,
+    #[serde(skip_serializing)]
+    content_check: content_check::ContentCheck,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -703,6 +708,11 @@ impl TransferJob {
 
     pub fn modify_time(&self) {
         if self.r#type == JobType::Printer {
+            return;
+        }
+        // Nothing of the file was written: a partial download beside it is
+        // left from an earlier transfer and must not take its place.
+        if self.data_stream.is_none() {
             return;
         }
         if let DataSource::FilePath(p) = &self.data_source {
@@ -1018,6 +1028,7 @@ impl TransferJob {
             last_modified,
             file_size,
             is_resume: self.is_resume,
+            nd_content_hash: self.offers_content_hash(),
             ..Default::default()
         });
         msg.set_file_response(resp);
@@ -1465,6 +1476,7 @@ pub fn transform_windows_path(entries: &mut Vec<FileEntry>) {
     }
 }
 
+#[derive(Debug, Clone)]
 pub enum DigestCheckResult {
     IsSame,
     NeedConfirm(FileTransferDigest),
