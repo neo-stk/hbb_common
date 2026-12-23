@@ -3,26 +3,43 @@ use std::{
     sync::{Arc, Once, RwLock},
 };
 
-use rustls::crypto::{aws_lc_rs, CryptoProvider};
+use tokio_rustls::rustls::crypto::{
+    aws_lc_rs::{self, kx_group},
+    CryptoProvider,
+};
 
 use crate::config::allow_insecure_tls_fallback;
 
-/// Makes aws-lc-rs the crypto of every rustls connection of the process and returns it. It offers
-/// the hybrid key exchange X25519MLKEM768 first, together with a plain X25519 key, so a server
-/// that knows only X25519 answers without another round trip.
+/// aws-lc-rs with the hybrid key exchange X25519MLKEM768 first. The groups are named here because
+/// rustls' own order changes between releases. rustls sends a key for the first hybrid and the
+/// first classical group; with X25519 as that one, a server that knows only X25519 answers without
+/// another round trip.
+fn crypto_provider() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: vec![
+            kx_group::X25519MLKEM768,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ],
+        ..aws_lc_rs::default_provider()
+    }
+}
+
+/// Makes [`crypto_provider`] the crypto of every rustls connection of the process and returns it.
 ///
 /// Call it before anything builds a rustls configuration of its own: reqwest and tokio-tungstenite
 /// take the process default, and reqwest panics without one.
 pub fn install_crypto_provider() -> Arc<CryptoProvider> {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        if aws_lc_rs::default_provider().install_default().is_err() {
+        if crypto_provider().install_default().is_err() {
             log::warn!("Another TLS crypto provider was installed first");
         }
     });
     CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()))
+        .unwrap_or_else(|| Arc::new(crypto_provider()))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,7 +171,10 @@ mod tests {
             use std::io::BufRead;
             let go = std::env::var("GO").unwrap_or_else(|_| "go".to_owned());
             let mut child = std::process::Command::new(go)
-                .args(["run", concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/tls_server.go")])
+                .args([
+                    "run",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/tls_server.go"),
+                ])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -187,10 +207,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_key_exchange_is_hybrid_where_the_server_knows_it() {
-        use rustls::{HandshakeKind, NamedGroup, ProtocolVersion};
+        use tokio_rustls::rustls::{HandshakeKind, NamedGroup, ProtocolVersion};
 
         let server = GoServer::start();
-        let config = Arc::new(crate::verifier::client_config(true).unwrap());
         let name_of_server = rustls_pki_types::ServerName::from(std::net::Ipv4Addr::LOCALHOST);
         for (name, group, version, kind) in [
             // What the server and console are: Go with its defaults
@@ -220,7 +239,9 @@ mod tests {
                 HandshakeKind::Full,
             ),
         ] {
-            let stream = tokio_rustls::TlsConnector::from(config.clone())
+            // One each: a configuration remembers the group a server chose
+            let config = Arc::new(crate::verifier::client_config(true).unwrap());
+            let stream = tokio_rustls::TlsConnector::from(config)
                 .connect(name_of_server.clone(), server.connect(name).await)
                 .await
                 .unwrap_or_else(|e| panic!("{}: {}", name, e));
