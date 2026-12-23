@@ -3112,6 +3112,9 @@ pub struct LocalConfig {
     neodesk_connection_mode_status: String,
     #[serde(default, deserialize_with = "deserialize_string")]
     neodesk_connection_mode_error: String,
+    // The public key of the server that set the mode, see `connection_mode_counts`.
+    #[serde(default, deserialize_with = "deserialize_string")]
+    neodesk_connection_mode_server: String,
     // Maps last (see the note above): emitted as TOML tables.
     #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
     options: HashMap<String, String>,
@@ -3270,45 +3273,28 @@ impl LocalConfig {
         });
     }
 
+    /// The connection mode the configured server set, or one no server set.
     pub fn get_connection_mode() -> String {
-        LOCAL_CONFIG
-            .read()
-            .unwrap()
-            .neodesk_connection_mode
-            .clone()
+        Self::read_connection_mode(|config| config.neodesk_connection_mode.clone())
     }
 
     pub fn get_connection_mode_revision() -> u64 {
-        LOCAL_CONFIG
-            .read()
-            .unwrap()
-            .neodesk_connection_mode_revision
+        Self::read_connection_mode(|config| config.neodesk_connection_mode_revision)
     }
 
     pub fn get_connection_mode_command_id() -> String {
-        LOCAL_CONFIG
-            .read()
-            .unwrap()
-            .neodesk_connection_mode_command_id
-            .clone()
+        Self::read_connection_mode(|config| config.neodesk_connection_mode_command_id.clone())
     }
 
     pub fn get_connection_mode_status() -> String {
-        LOCAL_CONFIG
-            .read()
-            .unwrap()
-            .neodesk_connection_mode_status
-            .clone()
+        Self::read_connection_mode(|config| config.neodesk_connection_mode_status.clone())
     }
 
     pub fn get_connection_mode_error() -> String {
-        LOCAL_CONFIG
-            .read()
-            .unwrap()
-            .neodesk_connection_mode_error
-            .clone()
+        Self::read_connection_mode(|config| config.neodesk_connection_mode_error.clone())
     }
 
+    /// Keeps what the configured server said about the connection mode.
     pub fn set_connection_mode_policy(
         mode: &str,
         revision: u64,
@@ -3316,14 +3302,85 @@ impl LocalConfig {
         status: &str,
         error: &str,
     ) {
+        let server_key = Self::configured_server_key();
         Self::change(|config| {
-            config.neodesk_connection_mode = mode.to_owned();
-            config.neodesk_connection_mode_revision = revision;
-            config.neodesk_connection_mode_command_id = command_id.to_owned();
-            config.neodesk_connection_mode_status = status.to_owned();
-            config.neodesk_connection_mode_error = error.to_owned();
-            true
+            config.put_connection_mode(&server_key, mode, revision, command_id, status, error)
         });
+    }
+
+    /// Takes a mode a server set before its key was kept as the configured
+    /// server's. For the start of the service, before the settings change.
+    pub fn mark_connection_mode_server() {
+        let server_key = Self::configured_server_key();
+        if LOCAL_CONFIG.read().unwrap().connection_mode_unmarked(&server_key) {
+            Self::change(|config| {
+                let unmarked = config.connection_mode_unmarked(&server_key);
+                if unmarked {
+                    config.neodesk_connection_mode_server = server_key;
+                }
+                unmarked
+            });
+        }
+    }
+
+    fn configured_server_key() -> String {
+        Config::get_option(keys::OPTION_KEY).trim().to_owned()
+    }
+
+    fn read_connection_mode<T: Default>(read: impl FnOnce(&LocalConfig) -> T) -> T {
+        let server_key = Self::configured_server_key();
+        let config = LOCAL_CONFIG.read().unwrap();
+        if config.connection_mode_counts(&server_key) {
+            read(&config)
+        } else {
+            T::default()
+        }
+    }
+
+    /// Whether the kept mode counts with `server_key` in the settings. It
+    /// belongs to the server that set it: after a move the device has no mode
+    /// and no revision, so the new server's first change is taken, and the
+    /// same server at a new address, or the device back at it, finds its own.
+    /// Without a kept key the mode counts.
+    fn connection_mode_counts(&self, server_key: &str) -> bool {
+        self.neodesk_connection_mode_server.is_empty()
+            || self.neodesk_connection_mode_server == server_key
+    }
+
+    /// Whether a server set the mode (its changes count from revision 1) and
+    /// its key isn't kept yet.
+    fn connection_mode_unmarked(&self, server_key: &str) -> bool {
+        self.neodesk_connection_mode_server.is_empty()
+            && self.neodesk_connection_mode_revision > 0
+            && !server_key.is_empty()
+    }
+
+    /// Returns whether anything is to be stored: a refused change of a new
+    /// server that has set nothing yet leaves the former server's mode.
+    fn put_connection_mode(
+        &mut self,
+        server_key: &str,
+        mode: &str,
+        revision: u64,
+        command_id: &str,
+        status: &str,
+        error: &str,
+    ) -> bool {
+        if revision == 0 && !self.connection_mode_counts(server_key) {
+            return false;
+        }
+        self.neodesk_connection_mode = mode.to_owned();
+        self.neodesk_connection_mode_revision = revision;
+        self.neodesk_connection_mode_command_id = command_id.to_owned();
+        self.neodesk_connection_mode_status = status.to_owned();
+        self.neodesk_connection_mode_error = error.to_owned();
+        // Revision 0 is a mode no server set
+        self.neodesk_connection_mode_server = if revision > 0 {
+            server_key.to_owned()
+        } else {
+            String::new()
+        };
+        true
     }
 }
 
@@ -4549,6 +4606,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_connection_mode_counts_only_for_the_server_that_set_it() {
+        let mut config = LocalConfig::default();
+        assert!(config.put_connection_mode("A", "incoming-only", 7, "a-7", "applied", ""));
+        assert!(config.connection_mode_counts("A"));
+        // Another server, or none: no mode and no revision
+        assert!(!config.connection_mode_counts("B"));
+        assert!(!config.connection_mode_counts(""));
+        // A change of B the device refused leaves A's mode for a way back
+        assert!(!config.put_connection_mode("B", "", 0, "", "rejected", "command_expired"));
+        assert!(config.connection_mode_counts("A"));
+        assert_eq!(config.neodesk_connection_mode, "incoming-only");
+        // B's first change is B's
+        assert!(config.put_connection_mode("B", "normal", 1, "b-1", "applied", ""));
+        assert!(config.connection_mode_counts("B"));
+        assert!(!config.connection_mode_counts("A"));
+
+        // A mode no server set stays with every server
+        let mut config = LocalConfig::default();
+        config.neodesk_connection_mode = "incoming-only".to_owned();
+        assert!(!config.connection_mode_unmarked("A"));
+        assert!(config.put_connection_mode("A", "incoming-only", 0, "", "rejected", "command_expired"));
+        assert!(config.connection_mode_counts("B"));
+
+        // One a server set before its key was kept counts, and gets its key
+        config.neodesk_connection_mode_revision = 7;
+        assert!(config.connection_mode_counts("B"));
+        assert!(config.connection_mode_unmarked("A"));
+    }
+
+    #[test]
     fn remote_connection_mode_requires_explicit_capability() {
         with_config_and_hard_settings(Config::default(), HashMap::new(), || {
             assert!(!is_remote_connection_mode_controlled());
@@ -4670,6 +4757,7 @@ pub(crate) mod tests {
         cfg.neodesk_connection_mode_command_id = "cmd-42".to_owned();
         cfg.neodesk_connection_mode_status = "applied".to_owned();
         cfg.neodesk_connection_mode_error = String::new();
+        cfg.neodesk_connection_mode_server = "server-key".to_owned();
         cfg.options.insert("enable-audio".to_owned(), "Y".to_owned());
         cfg.options
             .insert("custom-rendezvous-server".to_owned(), "panel.example".to_owned());
@@ -4710,6 +4798,10 @@ pub(crate) mod tests {
         assert_eq!(
             parsed.neodesk_connection_mode_status,
             cfg.neodesk_connection_mode_status
+        );
+        assert_eq!(
+            parsed.neodesk_connection_mode_server,
+            cfg.neodesk_connection_mode_server
         );
         assert_eq!(parsed.options, cfg.options);
         assert_eq!(parsed.ui_flutter, cfg.ui_flutter);
