@@ -613,6 +613,8 @@ mod tests {
     /// Test get_home_dir_trusted: returns valid path and ignores HOME env var
     #[test]
     fn test_get_home_dir_trusted() {
+        // The config tests find their files through HOME
+        let _guard = crate::config::tests::config_state_test_lock();
         let original_home = std::env::var("HOME").ok();
 
         // Set HOME to a fake/malicious path
