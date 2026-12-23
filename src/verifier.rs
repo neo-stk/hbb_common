@@ -209,13 +209,14 @@ pub fn client_config(danger_accept_invalid_cert: bool) -> ResultType<ClientConfi
 }
 
 pub fn client_config_safe() -> ResultType<ClientConfig> {
-    // Use the default builder which uses the default protocol versions and crypto provider.
+    // Use the default builder which uses the default protocol versions and the crypto provider
+    // installed here.
     // The with_protocol_versions API has been removed in rustls master branch:
     // https://github.com/rustls/rustls/pull/2599
     // This approach is consistent with tokio-tungstenite's usage:
     // https://github.com/snapview/tokio-tungstenite/blob/35d110c24c9d030d1608ec964d70c789dfb27452/src/tls.rs#L126
+    let provider = crate::tls::install_crypto_provider();
     let config_builder = rustls::ClientConfig::builder();
-    let provider = config_builder.crypto_provider().clone();
     let webpki_verifier = webpki_server_verifier(provider.clone())?;
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -249,6 +250,7 @@ pub fn client_config_safe() -> ResultType<ClientConfig> {
 }
 
 pub fn client_config_danger() -> ResultType<ClientConfig> {
+    crate::tls::install_crypto_provider();
     let config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerifier))
