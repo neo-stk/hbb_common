@@ -1025,5 +1025,8 @@ message Message {
     ScreenshotResponse screenshot_response= 30;
     TerminalAction terminal_action = 31;
     TerminalResponse terminal_response = 32;
+    // Auto login: the device types the password, only at its sign-in or lock
+    // screen. 33 is RustDesk's port_forward_channel.
+    OSLogin os_login = 34;
   }
 }
