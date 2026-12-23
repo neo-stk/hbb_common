@@ -59,6 +59,9 @@ message DisplayInfo {
 message PortForward {
   string host = 1;
   int32 port = 2;
+  // NeoDesk: the controller can keep the message channel for the tunnel
+  // (the client's src/tunnel_frames.rs) instead of raw mode.
+  bool nd_frames = 1001;
 }
 
 message FileTransfer {
@@ -111,6 +114,9 @@ message ChatMessage { string text = 1; }
 message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
+  // NeoDesk: this tunnel keeps the message channel, as the controller
+  // asked with PortForward.nd_frames.
+  bool nd_tunnel_frames = 1001;
 }
 
 message CodecAbility {
