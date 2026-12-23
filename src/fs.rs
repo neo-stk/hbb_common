@@ -419,6 +419,10 @@ pub struct TransferJob {
     digest: FileDigest,
     #[serde(skip_serializing)]
     content_check: content_check::ContentCheck,
+    /// The file of a download that may be written over: the person, or their
+    /// answer for all files, said yes for it.
+    #[serde(skip)]
+    replace: Option<i32>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -782,8 +786,17 @@ impl TransferJob {
                     if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
                         file.sync_all().await?;
                     }
+                    self.data_stream = None;
                     self.file_num = block.file_num;
                     let entry = &self.files[file_num];
+                    // The other computer asks first when it opens a file. One
+                    // that sends the contents without asking replaces nothing.
+                    if self.asks_before_replacing()
+                        && self.replace != Some(block.file_num)
+                        && join_validated_path(p, &entry.name)?.exists()
+                    {
+                        bail!("{} exists already", entry.name);
+                    }
                     let (path, digest_path) = if self.r#type == JobType::Printer {
                         (p.to_string_lossy().to_string(), None)
                     } else {
@@ -836,6 +849,10 @@ impl TransferJob {
         }
         self.transferred += block.data.len() as u64;
         Ok(())
+    }
+
+    fn asks_before_replacing(&self) -> bool {
+        self.is_remote && self.enable_overwrite_detection && self.r#type == JobType::Generic
     }
 
     #[inline]
@@ -1165,6 +1182,11 @@ impl TransferJob {
     }
 
     pub async fn confirm(&mut self, r: &FileTransferSendConfirmRequest) -> bool {
+        use file_transfer_send_confirm_request::Union;
+        self.replace = match r.union {
+            Some(Union::OffsetBlk(_)) | Some(Union::Skip(false)) => Some(r.file_num),
+            _ => None,
+        };
         if self.file_num() != r.file_num {
             // This branch will always be hit if:
             // 1. `confirm()` is called in `ui_cm_interface.rs`
@@ -1697,6 +1719,53 @@ mod tests {
         )
         .with_files(vec![new_file_entry(name)])?;
         Ok(job)
+    }
+
+    /// A download writes over a file only after a yes for that file.
+    #[tokio::test]
+    async fn a_download_replaces_a_file_only_after_a_yes() {
+        use file_transfer_send_confirm_request::Union;
+        let dir = TestTempDir::new("nd_replace");
+        std::fs::create_dir_all(&dir.path).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.join(name), "mine").unwrap();
+        }
+        let mut job = TransferJob::new_write(
+            1,
+            JobType::Generic,
+            String::new(),
+            DataSource::FilePath(dir.path.clone()),
+            0,
+            false,
+            true,
+            true,
+        )
+        .with_files(["a", "b", "new"].map(new_file_entry).to_vec())
+        .unwrap();
+        let block = |file_num| FileTransferBlock {
+            id: 1,
+            file_num,
+            data: b"theirs".to_vec().into(),
+            ..Default::default()
+        };
+        let answer = |file_num, union| FileTransferSendConfirmRequest {
+            id: 1,
+            file_num,
+            union: Some(union),
+            ..Default::default()
+        };
+        assert!(job.write(block(0)).await.is_err(), "nobody was asked");
+        job.confirm(&answer(0, Union::Skip(true))).await;
+        assert!(job.write(block(0)).await.is_err(), "the answer was no");
+        job.confirm(&answer(0, Union::OffsetBlk(0))).await;
+        job.write(block(0)).await.unwrap();
+        assert!(job.write(block(1)).await.is_err(), "the yes was for another file");
+        job.write(block(2)).await.unwrap();
+        job.modify_time();
+        let content = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(content("a"), "theirs");
+        assert_eq!(content("b"), "mine");
+        assert_eq!(content("new"), "theirs");
     }
 
     fn assert_err_contains(err: anyhow::Error, expected: &str) {
