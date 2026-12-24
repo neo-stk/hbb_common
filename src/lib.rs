@@ -574,6 +574,21 @@ pub fn time_based_rand() -> u32 {
     (x % 32768) as u32
 }
 
+/// Starts libsodium before the test program's first thread, as the apps do
+/// before theirs (the client's init_crypto). Starting it swaps the code of
+/// Poly1305, and a test that is encrypting at that moment goes on with a state
+/// the new code can't read: a crash, or a wrong tag.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[used]
+#[cfg_attr(target_os = "linux", link_section = ".init_array")]
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
+static START_SODIUM: extern "C" fn() = {
+    extern "C" fn start() {
+        sodiumoxide::init().expect("libsodium starts");
+    }
+    start
+};
+
 #[cfg(test)]
 mod test {
     use super::*;

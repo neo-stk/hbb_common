@@ -5134,6 +5134,9 @@ pub(crate) mod tests {
 
     /// Held by every test that changes the process-wide config, also in
     /// other modules (websocket.rs): tests run in parallel.
+    /// Also by the ones that decrypt: what doesn't open with the machine's ID
+    /// is tried with the device's key, which caches the key pair in the
+    /// config file of that moment (get_existing_key_pair).
     pub(crate) static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// Takes [`CONFIG_STATE_TEST_LOCK`], also after a test failed while
@@ -5681,6 +5684,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_validate_or_decrypt_keeps_plaintext_permanent_password_unchanged() {
+        let _guard = config_state_test_lock();
         let mut cfg = Config::default();
         cfg.password = "p@ssw0rd".to_owned();
         cfg.salt = "".to_owned();
@@ -5691,6 +5695,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_validate_or_decrypt_decrypts_00_permanent_password_without_forcing_store() {
+        let _guard = config_state_test_lock();
         let mut cfg = Config::default();
         let legacy_storage =
             encrypt_str_or_original("legacy-secret", PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
@@ -5703,6 +5708,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_validate_or_decrypt_rejects_corrupted_00_permanent_password_storage() {
+        let _guard = config_state_test_lock();
         let legacy_storage =
             encrypt_str_or_original("legacy-secret", PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
         let mut invalid_payload = base64::decode(
@@ -5722,6 +5728,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_validate_or_decrypt_rejects_encrypted_hashed_permanent_password_without_salt() {
+        let _guard = config_state_test_lock();
         let mut cfg = Config::default();
         let h1 = compute_permanent_password_h1("p@ssw0rd", "salt123");
         cfg.password = encode_permanent_password_encrypted_storage_from_h1(&h1).unwrap();
@@ -6933,6 +6940,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_permanent_password_sync_treats_same_encrypted_hash_as_unchanged() {
+        let _guard = config_state_test_lock();
         let mut cfg = Config::default();
         cfg.salt = "salt123".to_owned();
         let h1 = compute_permanent_password_h1("p@ssw0rd", &cfg.salt);
@@ -6951,6 +6959,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_permanent_password_from_h1_answers_the_password_login() {
+        let _guard = config_state_test_lock();
         let salt = "server-made-salt";
         let h1 = compute_permanent_password_h1("Console-Set-1", salt);
         let storage = permanent_password_storage_from_h1(&h1, salt).unwrap();
@@ -6988,6 +6997,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_permanent_password_sync_stores_incoming_encrypted_hash_when_local_empty() {
+        let _guard = config_state_test_lock();
         let salt = "salt123";
         let h1 = compute_permanent_password_h1("p@ssw0rd", salt);
         let incoming = encode_permanent_password_encrypted_storage_from_h1(&h1).unwrap();
@@ -7002,6 +7012,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_permanent_password_sync_rejects_non_current_storage_payloads() {
+        let _guard = config_state_test_lock();
         let invalid_payload = vec![42u8; sodiumoxide::crypto::secretbox::MACBYTES + 1];
         let invalid_storage = PERMANENT_PASSWORD_ENC_VERSION.to_owned()
             + &base64::encode(invalid_payload, base64::Variant::Original);
@@ -7042,6 +7053,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_permanent_password_sync_rejects_non_empty_storage_without_salt() {
+        let _guard = config_state_test_lock();
         let mut cfg = Config::default();
         let h1 = compute_permanent_password_h1("p@ssw0rd", "salt123");
         let incoming = encode_permanent_password_encrypted_storage_from_h1(&h1).unwrap();
@@ -7055,6 +7067,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_permanent_password_sync_empty_storage_clears_existing_password() {
+        let _guard = config_state_test_lock();
         let salt = "salt123";
         let h1 = compute_permanent_password_h1("p@ssw0rd", salt);
         let mut cfg = Config::default();
@@ -7068,6 +7081,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_permanent_password_sync_empty_storage_uses_incoming_salt() {
+        let _guard = config_state_test_lock();
         let old_salt = "old-salt";
         let h1 = compute_permanent_password_h1("p@ssw0rd", old_salt);
         let mut cfg = Config::default();
