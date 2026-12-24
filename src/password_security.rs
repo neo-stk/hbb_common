@@ -264,6 +264,7 @@ mod test {
 
     #[test]
     fn test() {
+        let _guard = crate::config::tests::config_state_test_lock();
         use super::*;
 
         let version = "00";
@@ -433,6 +434,7 @@ mod test {
 
     #[test]
     fn test_encryption_uses_random_nonce() {
+        let _guard = crate::config::tests::config_state_test_lock();
         use super::*;
 
         let data = b"test password 123";
@@ -452,6 +454,7 @@ mod test {
 
     #[test]
     fn test_decrypt_legacy_zero_nonce_payload() {
+        let _guard = crate::config::tests::config_state_test_lock();
         use super::*;
         use std::convert::TryInto;
 
@@ -468,6 +471,7 @@ mod test {
 
     #[test]
     fn test_decrypt_legacy_payload_starting_with_v1_marker() {
+        let _guard = crate::config::tests::config_state_test_lock();
         use super::*;
         use std::convert::TryInto;
 
@@ -490,6 +494,7 @@ mod test {
 
     #[test]
     fn test_invalid_short_v1_payload_returns_error() {
+        let _guard = crate::config::tests::config_state_test_lock();
         use super::*;
 
         let encrypted = vec![FORMAT_V1];
@@ -499,6 +504,7 @@ mod test {
 
     #[test]
     fn test_decrypt_legacy_string_does_not_request_store() {
+        let _guard = crate::config::tests::config_state_test_lock();
         use super::*;
         use sodiumoxide::base64::{encode, Variant};
         use std::convert::TryInto;
@@ -521,6 +527,7 @@ mod test {
 
     #[test]
     fn test_decrypt_legacy_vec_does_not_request_store() {
+        let _guard = crate::config::tests::config_state_test_lock();
         use super::*;
         use sodiumoxide::base64::{encode, Variant};
         use std::convert::TryInto;

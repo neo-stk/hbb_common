@@ -613,29 +613,28 @@ mod tests {
     /// Test get_home_dir_trusted: returns valid path and ignores HOME env var
     #[test]
     fn test_get_home_dir_trusted() {
-        // The config tests find their files through HOME
-        let _guard = crate::config::tests::config_state_test_lock();
-        let original_home = std::env::var("HOME").ok();
-
-        // Set HOME to a fake/malicious path
-        std::env::set_var("HOME", "/tmp/fake_malicious_home");
-        let result = get_home_dir_trusted();
-
-        // Restore original HOME
-        match original_home {
-            Some(home) => std::env::set_var("HOME", home),
-            None => std::env::remove_var("HOME"),
+        // In a process of its own: the environment belongs to the whole
+        // process, and C code in other tests' threads reads it unlocked
+        const FAKE_HOME: &str = "/tmp/fake_malicious_home";
+        const CHILD: &str = "ND_TEST_TRUSTED_HOME";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["platform::linux::tests::test_get_home_dir_trusted", "--exact"])
+                .env("HOME", FAKE_HOME)
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && out.contains("1 passed"), "{out}");
+            return;
         }
+        assert_eq!(std::env::var("HOME").as_deref(), Ok(FAKE_HOME));
 
         // Verify: returns valid path that is NOT the fake HOME
-        if let Some(path) = result {
+        if let Some(path) = get_home_dir_trusted() {
             assert!(path.is_absolute(), "Path should be absolute: {:?}", path);
             assert!(path.is_dir(), "Path should be a directory: {:?}", path);
-            assert_ne!(
-                path.to_string_lossy(),
-                "/tmp/fake_malicious_home",
-                "Should not use HOME env var"
-            );
+            assert_ne!(path, Path::new(FAKE_HOME), "Should not use HOME env var");
         }
     }
 
