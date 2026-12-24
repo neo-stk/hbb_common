@@ -825,16 +825,18 @@ impl Config2 {
         keep_secret_options(&mut cfg.options, &own.options);
         keep_host_options(&mut cfg.options, &own.options);
         cfg.unlock_pin = own.unlock_pin.clone();
-        // A password change on either side reaches the other through the
-        // floor (#1298).
+        // The trusted-devices list never crosses between processes: each keeps
+        // its own, so no process can plant a trust in another's. Only the floor
+        // is shared, always the later of the two, so a password change on
+        // either side ends the trusts on both (#1298).
+        cfg.trusted_devices = own.trusted_devices.clone();
         cfg.trusted_floor = Self::merge_trusted_floor(own.trusted_floor, cfg.trusted_floor);
         Self::set_locked(&mut own, cfg)
     }
 
-    /// Takes a config2 the service sent, like [`Config2::set`], but keeps this
-    /// process's own trusted devices: the signed-in person's list is the one
-    /// that counts, and the service only mirrors it, so it never writes the
-    /// list back (neodeskapp/neodesk#1298).
+    /// Takes a config2 another process sent, keeping this process's own
+    /// trusted devices and taking the later of the two floors: the list is
+    /// each process's own and never crosses, only the floor does (#1298).
     pub fn set_from_user_server(mut cfg: Config2) -> bool {
         let mut own = CONFIG2.write().unwrap();
         cfg.trusted_devices = own.trusted_devices.clone();
@@ -1778,12 +1780,19 @@ impl Config {
 
     /// Install a snapshot received over the authenticated service connection.
     /// A missing or malformed key leaves the host waiting for the service.
-    pub fn set_service_config(config: Config, config2: Config2) -> bool {
+    pub fn set_service_config(config: Config, mut config2: Config2) -> bool {
         if !Self::secrets_in_memory() || !is_ed25519_key_pair(&config.key_pair) {
             return false;
         }
         *KEY_PAIR.lock().unwrap() = Some(config.key_pair.clone());
         Self::set(config);
+        // The trusted-devices list stays this process's own even at its start:
+        // the service's list never replaces it. The floor is the later of the
+        // own stored one, loaded here, and the service's (#1298).
+        let stored = Self::load_::<Config2>("2");
+        config2.trusted_devices = stored.trusted_devices;
+        config2.trusted_floor =
+            Config2::merge_trusted_floor(stored.trusted_floor, config2.trusted_floor);
         Config2::set(config2);
         true
     }
@@ -2352,8 +2361,10 @@ impl Config {
             return true;
         }
         config.password = stored;
-        config.store();
+        // Raise the floor before storing the password, so a crash in between
+        // can't leave the new password counting the old trusts (#1298).
         Self::clear_trusted_devices();
+        config.store();
         true
     }
 
@@ -2391,8 +2402,10 @@ impl Config {
             return Ok(false);
         }
 
-        config.store();
+        // Raise the floor before storing, so a crash in between can't leave the
+        // new password counting the old trusts (#1298).
         Self::clear_trusted_devices();
+        config.store();
         Ok(true)
     }
 
@@ -2412,9 +2425,11 @@ impl Config {
         let mut config = CONFIG.write().unwrap();
         match Self::apply_permanent_password_storage_for_sync(&mut config, &storage, salt) {
             Ok(true) => {
+                // Raise the floor before storing, so a crash in between can't
+                // leave the new password counting the old trusts (#1298).
+                Self::clear_trusted_devices();
                 config.store();
                 drop(config);
-                Self::clear_trusted_devices();
                 true
             }
             // Already this password with this salt
@@ -4060,9 +4075,11 @@ impl TrustedDevice {
         self.time + DAYS_90 < crate::get_time()
     }
 
-    /// Whether this entry still counts: it has a v2 key and is not outdated.
+    /// Whether this entry still counts: it has a v2 key, is not outdated, and
+    /// is not dated in the future. A future time would sit above the floor and
+    /// so survive a password change, so it does not count (#1298).
     pub fn valid(&self) -> bool {
-        !self.key.is_empty() && !self.outdate()
+        !self.key.is_empty() && !self.outdate() && self.time <= crate::get_time()
     }
 }
 
@@ -4693,7 +4710,10 @@ pub(crate) mod tests {
     #[test]
     fn a_trusted_device_counts_only_with_a_key_inside_90_days() {
         let _lock = config_state_test_lock();
-        Config::clear_trusted_devices();
+        // A fresh config2 (floor 0, empty list) and an empty read cache, so the
+        // past-dated entries below count without the floor getting in the way.
+        let _state2 = Config2StateGuard::new(Config2::default());
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
         let now = crate::get_time();
         let dev = |k: u8, id: &str, name: &str, time: i64| TrustedDevice {
             key: Bytes::from(vec![k; 32]),
@@ -4703,15 +4723,19 @@ pub(crate) mod tests {
             platform: "linux".into(),
         };
 
-        // A fresh v2 entry is found by its id and key; a v1 (no key) and an
-        // expired one are dropped and never found.
-        Config::add_trusted_device(dev(1, "a", "alice", now));
+        // A fresh v2 entry is found by its id and key; a v1 (no key), an
+        // expired one and one dated in the future are dropped and never found.
+        Config::add_trusted_device(dev(1, "a", "alice", now - 1000));
         assert_eq!(
             Config::trusted_device_key_match("a", &[1u8; 32]),
             Some(Bytes::from(vec![1u8; 32]))
         );
-        Config::add_trusted_device(TrustedDevice { key: Bytes::new(), ..dev(0, "v1", "x", now) });
+        Config::add_trusted_device(TrustedDevice {
+            key: Bytes::new(),
+            ..dev(0, "v1", "x", now - 1000)
+        });
         Config::add_trusted_device(dev(9, "old", "x", now - 91 * 24 * 60 * 60 * 1000));
+        Config::add_trusted_device(dev(8, "future", "x", now + 60 * 60 * 1000));
         assert!(
             Config::get_trusted_devices().iter().all(|d| d.id != "v1"),
             "a v1 entry without a key is dropped"
@@ -4721,10 +4745,15 @@ pub(crate) mod tests {
             None,
             "an entry past 90 days"
         );
+        assert_eq!(
+            Config::trusted_device_key_match("future", &[8u8; 32]),
+            None,
+            "an entry dated in the future"
+        );
 
         // Two accounts (two names) on one computer keep both, and a login
         // matches the key it sent, not just any of the id's keys.
-        Config::add_trusted_device(dev(2, "a", "bob", now));
+        Config::add_trusted_device(dev(2, "a", "bob", now - 1000));
         assert_eq!(Config::get_trusted_devices().iter().filter(|d| d.id == "a").count(), 2);
         assert_eq!(
             Config::trusted_device_key_match("a", &[2u8; 32]),
@@ -4734,7 +4763,7 @@ pub(crate) mod tests {
 
         // The same account trusting again with a new key replaces its row, it
         // does not add a second: alice's key becomes 3, bob's stays.
-        Config::add_trusted_device(dev(3, "a", "alice", now + 1));
+        Config::add_trusted_device(dev(3, "a", "alice", now - 900));
         let alice: Vec<u8> = Config::get_trusted_devices()
             .into_iter()
             .filter(|d| d.id == "a" && d.name == "alice")
@@ -4743,10 +4772,10 @@ pub(crate) mod tests {
         assert_eq!(alice, vec![3], "one row per account, its key replaced");
         assert_eq!(Config::get_trusted_devices().iter().filter(|d| d.id == "a").count(), 2);
 
-        // At most ten accounts per id; the oldest goes. alice and bob are the
-        // oldest, so adding ten more names (keys 10..=19) drops them.
+        // At most ten accounts per id; the oldest goes. alice (now-900) and
+        // bob (now-1000) are the oldest, so adding ten newer names drops them.
         for k in 10u8..20 {
-            Config::add_trusted_device(dev(k, "a", &format!("n{k}"), now + 100 + k as i64));
+            Config::add_trusted_device(dev(k, "a", &format!("n{k}"), now - 800 + k as i64));
         }
         assert_eq!(
             Config::get_trusted_devices().iter().filter(|d| d.id == "a").count(),
@@ -4762,69 +4791,150 @@ pub(crate) mod tests {
         );
 
         // A different id is independent, and remove by key takes only that one.
-        Config::add_trusted_device(dev(1, "b", "alice", now));
+        Config::add_trusted_device(dev(1, "b", "alice", now - 1000));
         assert_eq!(
             Config::trusted_device_key_match("b", &[1u8; 32]),
             Some(Bytes::from(vec![1u8; 32]))
         );
         Config::remove_trusted_devices(&vec![Bytes::from(vec![1u8; 32])]);
         assert_eq!(Config::trusted_device_key_match("b", &[1u8; 32]), None, "removed by key");
-        Config::clear_trusted_devices();
     }
 
-    // The person keeps their own trusted devices when the service's config
-    // comes back (set_from_user_server), while the service takes the person's
-    // list the other way (set_from_other_process). #1298.
+    /// A trusted-devices list stored the way set_trusted_devices does, so
+    /// get_trusted_devices reads it; a plain-text list would be ignored (#1298).
+    fn encrypted_listing(ds: &[TrustedDevice]) -> String {
+        encrypt_str_or_original(
+            &serde_json::to_string(ds).unwrap(),
+            PASSWORD_ENC_VERSION,
+            1024 * 1024,
+        )
+    }
+
+    // The trusted-devices list never crosses between processes: each keeps its
+    // own, whichever way a config2 is taken, so no process can plant a trust in
+    // another's. Only the floor crosses. #1298.
     #[test]
-    fn the_person_keeps_their_trusted_devices_when_the_service_config_comes_back() {
+    fn each_process_keeps_its_own_trusted_list() {
         let _lock = config_state_test_lock();
+        let _state2 = Config2StateGuard::new(Config2::default());
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
         let now = crate::get_time();
-        let dev = |k: u8, id: &str| TrustedDevice {
-            key: Bytes::from(vec![k; 32]),
-            time: now,
-            id: id.into(),
-            name: "x".into(),
-            platform: "linux".into(),
-        };
-        let listing = |ds: &[TrustedDevice]| serde_json::to_string(ds).unwrap();
 
-        // The person trusts A; the service sends its config carrying a
-        // different list. The person keeps A and never takes the service's.
-        Config::clear_trusted_devices();
-        Config::add_trusted_device(dev(1, "a"));
-        let mut from_service = Config2::get();
-        from_service.trusted_devices = listing(&[dev(2, "b")]);
-        Config2::set_from_user_server(from_service);
-        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some(), "the person keeps their own");
-        assert!(Config::trusted_device_key_match("b", &[2u8; 32]).is_none(), "the service's list is not taken");
+        // This process trusts A. A config2 arriving from another process carries
+        // a different, encrypted list (B). Whichever way it is taken, this
+        // process keeps A and never takes B.
+        for take in [
+            Config2::set_from_user_server as fn(Config2) -> bool,
+            Config2::set_from_other_process,
+        ] {
+            Config::set_trusted_devices(vec![trusted_test_device(1, "a", now - 1000)]);
+            let mut incoming = Config2::get();
+            incoming.trusted_devices = encrypted_listing(&[trusted_test_device(2, "b", now - 1000)]);
+            take(incoming);
+            assert!(
+                Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+                "keeps its own list"
+            );
+            assert!(
+                Config::trusted_device_key_match("b", &[2u8; 32]).is_none(),
+                "never takes the other process's list"
+            );
+        }
+    }
 
-        // A second person's window keeps only their own list, never the first
-        // person's that the service mirrors.
-        Config::clear_trusted_devices();
-        Config::add_trusted_device(dev(3, "p2"));
-        let mut mirror_of_p1 = Config2::get();
-        mirror_of_p1.trusted_devices = listing(&[dev(4, "p1")]);
-        Config2::set_from_user_server(mirror_of_p1);
-        assert!(Config::trusted_device_key_match("p2", &[3u8; 32]).is_some());
-        assert!(Config::trusted_device_key_match("p1", &[4u8; 32]).is_none(), "a second person never gets the first's trusts");
+    // A password change on one side raises the floor; the floor crosses on the
+    // next sync and ends the other side's older trusts, though the list itself
+    // never crosses. #1298.
+    #[test]
+    fn the_floor_crosses_and_ends_the_other_sides_older_trusts() {
+        let _lock = config_state_test_lock();
+        let _state2 = Config2StateGuard::new(Config2::default());
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        let now = crate::get_time();
 
-        // The other direction: the service takes the person's list, an empty
-        // one too. "Remove all" on the person clears the service's mirror
-        // (an empty list is applied, not read as "nothing sent").
-        Config::clear_trusted_devices();
-        let empty_from_person = Config2::get();
-        Config::add_trusted_device(dev(5, "c")); // the service still holds c
-        assert!(Config::trusted_device_key_match("c", &[5u8; 32]).is_some());
-        Config2::set_from_other_process(empty_from_person);
-        assert!(Config::get_trusted_devices().is_empty(), "remove-all clears the service's mirror");
+        // This side trusts A, given before any password change.
+        Config::set_trusted_devices(vec![trusted_test_device(1, "a", now - 10_000)]);
+        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some());
 
-        // No revive: the person has nothing; the service sends its older copy
-        // back (still holding c). The removed trust must not come back.
-        let mut stale = Config2::get();
-        stale.trusted_devices = listing(&[dev(5, "c")]);
-        Config2::set_from_user_server(stale);
-        assert!(Config::get_trusted_devices().is_empty(), "a removed trust is not revived from the service");
-        Config::clear_trusted_devices();
+        // The other side changed its permanent password: its floor is now, and
+        // its config2 arrives (its own list carried too). The floor crosses,
+        // the list does not.
+        let mut from_other = Config2::get();
+        from_other.trusted_floor = now;
+        from_other.trusted_devices = encrypted_listing(&[trusted_test_device(2, "b", now - 500)]);
+        Config2::set_from_other_process(from_other);
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_none(),
+            "a trust from before the other side's password change stops counting"
+        );
+        assert!(
+            Config::trusted_device_key_match("b", &[2u8; 32]).is_none(),
+            "and the other side's list still never crosses"
+        );
+    }
+
+    // At the person's process start, set_service_config keeps the person's own
+    // stored list and takes the later floor (its own stored one loaded first),
+    // so the service's list never replaces it and a higher floor is not lost.
+    // #1298.
+    #[test]
+    fn set_service_config_keeps_the_list_and_takes_the_later_floor() {
+        let _lock = config_state_test_lock();
+        let _file = ConfigFileRestoreGuard::new(Config::file());
+        let _file2 = ConfigFileRestoreGuard::new(Config2::file());
+        let _key = KeyPairCacheGuard::new();
+        let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2 = Config2StateGuard::new(Config2::default());
+        struct ClearMemoryMode;
+        impl Drop for ClearMemoryMode {
+            fn drop(&mut self) {
+                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _mode = ClearMemoryMode;
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        let now = crate::get_time();
+
+        // The person's own stored config2: a trust A and a floor F1, both on
+        // disk. A is above F1, so it counts.
+        Config::set_trusted_devices(vec![trusted_test_device(1, "a", now - 10)]);
+        Config::raise_trusted_floor(now - 1000);
+        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some());
+
+        // A service snapshot with a key, a different list B and an older floor.
+        let mut config = Config::default();
+        config.key_pair = test_key_pair();
+        let mut service2 = Config2::default();
+        service2.trusted_devices = encrypted_listing(&[trusted_test_device(2, "b", now - 10)]);
+        service2.trusted_floor = now - 5000;
+
+        Config::hold_service_secrets_in_memory();
+        assert!(Config::set_service_config(config, service2));
+
+        // The person keeps A, never takes B, and the floor is the later one
+        // (F1): an entry below F1 still does not count.
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+            "keeps its own list at start"
+        );
+        assert!(
+            Config::trusted_device_key_match("b", &[2u8; 32]).is_none(),
+            "never takes the service's list"
+        );
+        // Prove the floor is the later one (F1), not the service's older F2:
+        // an entry between F2 and F1, read back through the floor, is dropped.
+        let mut probe = Config2::get();
+        probe.trusted_devices = encrypted_listing(&[
+            trusted_test_device(1, "a", now - 10),
+            trusted_test_device(3, "c", now - 3000),
+        ]);
+        Config2::set(probe);
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some());
+        assert!(
+            Config::trusted_device_key_match("c", &[3u8; 32]).is_none(),
+            "the later floor still blocks an entry below it"
+        );
     }
 
     fn trusted_test_device(k: u8, id: &str, time: i64) -> TrustedDevice {
@@ -4873,8 +4983,7 @@ pub(crate) mod tests {
         // The service's older config still carries the trust; the floor keeps
         // it out when it comes back.
         let mut stale = Config2::get();
-        stale.trusted_devices =
-            serde_json::to_string(&[trusted_test_device(1, "a", t_trust)]).unwrap();
+        stale.trusted_devices = encrypted_listing(&[trusted_test_device(1, "a", t_trust)]);
         Config2::set_from_user_server(stale);
         assert!(
             Config::get_trusted_devices().is_empty(),
@@ -4961,7 +5070,7 @@ pub(crate) mod tests {
         // person keeps the later trust.
         let mut from_service = Config2::get();
         from_service.trusted_devices =
-            serde_json::to_string(&[trusted_test_device(1, "a", crate::get_time())]).unwrap();
+            encrypted_listing(&[trusted_test_device(2, "other", crate::get_time())]);
         Config2::set_from_user_server(from_service);
         assert!(
             Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
