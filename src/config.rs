@@ -2142,6 +2142,28 @@ impl Config {
         Self::set(cfg)
     }
 
+    /// The root service takes the person's `(config, config2)`: its own trusted
+    /// list stays and the later floor is kept, like every process. When the
+    /// permanent password or salt it takes really differs and the person's
+    /// config brought no later floor than the service already had — an older
+    /// app that changed the password without raising the floor — the service
+    /// raises the floor itself, so the change still ends every trust. A newer
+    /// app's later floor came with it and is kept, so a trust given after the
+    /// change survives (neodeskapp/neodesk#1298).
+    pub fn set_from_user_server_at_service(config: Config, config2: Config2) -> bool {
+        let own_floor = CONFIG2.read().unwrap().trusted_floor;
+        let before = Self::get_local_permanent_password_storage_and_salt();
+        let changed = Self::set_from_user_server(config);
+        let changed2 = Config2::set_from_user_server(config2);
+        // The floor the two settled on: one from a clock ahead doesn't count
+        if CONFIG2.read().unwrap().trusted_floor <= own_floor
+            && Self::get_local_permanent_password_storage_and_salt() != before
+        {
+            Self::clear_trusted_devices();
+        }
+        changed || changed2
+    }
+
     /// Get existing key pair without generating a new one.
     /// Returns None if no key pair exists in cache or config file.
     pub fn get_existing_key_pair() -> Option<KeyPair> {
@@ -5129,6 +5151,67 @@ pub(crate) mod tests {
             Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
             "the trust survives the other direction"
         );
+    }
+
+    // The service raises the floor itself only for an older app's password
+    // change (one that brings no later floor). A newer app brings its own later
+    // floor, so a trust given after the change survives. #1298.
+    #[test]
+    fn the_service_raises_the_floor_only_for_an_older_apps_password_change() {
+        let _lock = config_state_test_lock();
+        let _file = ConfigFileRestoreGuard::new(Config::file());
+        let _file2 = ConfigFileRestoreGuard::new(Config2::file());
+        let _key = KeyPairCacheGuard::new();
+        let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2 = Config2StateGuard::new(Config2::default());
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        let now = crate::get_time();
+        let set_root_password = |p: &str| CONFIG.write().unwrap().password = p.to_owned();
+
+        // Newer app: its config brings a later floor with the changed password,
+        // so the floor is not raised to now and a trust given after the change
+        // (A, dated after that floor) survives.
+        set_root_password("service-password-0");
+        Config::set_trusted_devices(vec![trusted_test_device(1, "a", now - 100)]);
+        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some());
+        let mut newer = Config2::get();
+        newer.trusted_floor = now - 200;
+        let mut newer_config = Config::get();
+        newer_config.password = "service-password-1".to_owned();
+        Config::set_from_user_server_at_service(newer_config, newer);
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+            "a trust given after a newer app's password change survives"
+        );
+
+        // Older app: no floor comes with the changed password, so the service
+        // raises the floor itself and the older trust ends.
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        set_root_password("service-password-2");
+        Config::set_trusted_devices(vec![trusted_test_device(2, "b", now - 100)]);
+        assert!(Config::trusted_device_key_match("b", &[2u8; 32]).is_some());
+        let mut older = Config2::get();
+        older.trusted_floor = 0;
+        let mut older_config = Config::get();
+        older_config.password = "service-password-3".to_owned();
+        Config::set_from_user_server_at_service(older_config, older);
+        assert!(
+            Config::trusted_device_key_match("b", &[2u8; 32]).is_none(),
+            "an older app's password change raises the floor and ends the older trust"
+        );
+
+        // A floor from a clock that is ahead doesn't count, so it ends the
+        // older trust too.
+        Config::set_trusted_devices(vec![trusted_test_device(3, "c", crate::get_time())]);
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        CONFIG2.write().unwrap().trusted_floor = now - 1000;
+        assert!(Config::trusted_device_key_match("c", &[3u8; 32]).is_some());
+        let mut ahead = Config2::get();
+        ahead.trusted_floor = now + 3_600_000;
+        let mut ahead_config = Config::get();
+        ahead_config.password = "service-password-4".to_owned();
+        Config::set_from_user_server_at_service(ahead_config, ahead);
+        assert!(Config::trusted_device_key_match("c", &[3u8; 32]).is_none());
     }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
