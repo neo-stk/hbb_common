@@ -413,6 +413,12 @@ pub struct Config2 {
     unlock_pin: String,
     #[serde(default, deserialize_with = "deserialize_string")]
     trusted_devices: String,
+    // Trusts whose time is at or before this (ms) no longer count. A real
+    // permanent password change or "remove all" sets it to now; a sync takes
+    // the later of the two sides' values, so a password set on one side ends
+    // the trusts on both without comparing passwords (neodeskapp/neodesk#1298).
+    #[serde(default)]
+    trusted_floor: i64,
 
     #[serde(default)]
     socks: Option<Socks5Server>,
@@ -784,9 +790,11 @@ impl Config2 {
         if *current == cfg {
             return false;
         }
-        // Drop the trusted-devices read cache when the list changes, so the
-        // next read comes from the new config (neodeskapp/neodesk#1298).
-        if current.trusted_devices != cfg.trusted_devices {
+        // Drop the trusted-devices read cache when the list or the floor
+        // changes, so the next read comes from the new config (#1298).
+        if current.trusted_devices != cfg.trusted_devices
+            || current.trusted_floor != cfg.trusted_floor
+        {
             TRUSTED_DEVICES.write().unwrap().1 = false;
         }
         *current = cfg;
@@ -817,6 +825,9 @@ impl Config2 {
         keep_secret_options(&mut cfg.options, &own.options);
         keep_host_options(&mut cfg.options, &own.options);
         cfg.unlock_pin = own.unlock_pin.clone();
+        // A password change on either side reaches the other through the
+        // floor (#1298).
+        cfg.trusted_floor = Self::merge_trusted_floor(own.trusted_floor, cfg.trusted_floor);
         Self::set_locked(&mut own, cfg)
     }
 
@@ -827,7 +838,22 @@ impl Config2 {
     pub fn set_from_user_server(mut cfg: Config2) -> bool {
         let mut own = CONFIG2.write().unwrap();
         cfg.trusted_devices = own.trusted_devices.clone();
+        cfg.trusted_floor = Self::merge_trusted_floor(own.trusted_floor, cfg.trusted_floor);
         Self::set_locked(&mut own, cfg)
+    }
+
+    /// The floor the two sides of a sync settle on. A value later than now is
+    /// a clock out of step and does not take part, so it can't block new
+    /// trusts across syncs; the larger of the rest counts. When both are in
+    /// the future it is now - 1, so a trust given now still counts (#1298).
+    fn merge_trusted_floor(a: i64, b: i64) -> i64 {
+        let now = crate::get_time();
+        match (a <= now, b <= now) {
+            (true, true) => a.max(b),
+            (true, false) => a,
+            (false, true) => b,
+            (false, false) => now - 1,
+        }
     }
 }
 
@@ -2647,6 +2673,7 @@ impl Config {
         // stale rather than refilled with the old list. set_trusted_devices
         // takes the write lock, so it runs only after the read lock is let go.
         let config2 = CONFIG2.read().unwrap();
+        let floor = config2.trusted_floor;
         let (decrypted, succ, store) =
             decrypt_str_or_original(&config2.trusted_devices, PASSWORD_ENC_VERSION);
         if !succ {
@@ -2654,7 +2681,9 @@ impl Config {
         }
         let mut devices: Vec<TrustedDevice> = serde_json::from_str(&decrypted).unwrap_or_default();
         let len = devices.len();
-        devices.retain(|d| d.valid());
+        // A trust from at or before the floor no longer counts: a permanent
+        // password change or "remove all" moved the floor past it (#1298).
+        devices.retain(|d| d.valid() && d.time > floor);
         let rewrite = store || devices.len() != len;
         *TRUSTED_DEVICES.write().unwrap() = (devices.clone(), true);
         drop(config2);
@@ -2685,6 +2714,19 @@ impl Config {
     pub const MAX_TRUSTED_PER_ID: usize = 10;
 
     pub fn add_trusted_device(device: TrustedDevice) {
+        // A floor in the future (a clock set back, or a future value synced in)
+        // must not block new trusts forever: bring it down to now, so a trust
+        // given from now on counts. The trust's own time is left alone, since
+        // it also dates the 90-day life (#1298).
+        {
+            let mut config = CONFIG2.write().unwrap();
+            let now = crate::get_time();
+            if config.trusted_floor >= now {
+                config.trusted_floor = now - 1;
+                config.store();
+                TRUSTED_DEVICES.write().unwrap().1 = false;
+            }
+        }
         let mut devices = Self::get_trusted_devices();
         // One entry per caller id and name: the same account trusting this
         // device again (it lost its key, or the device replaced it) replaces
@@ -2733,7 +2775,20 @@ impl Config {
     }
 
     pub fn clear_trusted_devices() {
+        Self::raise_trusted_floor(crate::get_time());
         Self::set_trusted_devices(Default::default());
+    }
+
+    /// Moves the floor forward to `at` (ms), never backward, so trusts at or
+    /// before it stop counting, and drops the read cache (#1298).
+    fn raise_trusted_floor(at: i64) {
+        let mut config = CONFIG2.write().unwrap();
+        if at <= config.trusted_floor {
+            return;
+        }
+        config.trusted_floor = at;
+        config.store();
+        TRUSTED_DEVICES.write().unwrap().1 = false;
     }
 
     pub fn get() -> Config {
@@ -4770,6 +4825,201 @@ pub(crate) mod tests {
         Config2::set_from_user_server(stale);
         assert!(Config::get_trusted_devices().is_empty(), "a removed trust is not revived from the service");
         Config::clear_trusted_devices();
+    }
+
+    fn trusted_test_device(k: u8, id: &str, time: i64) -> TrustedDevice {
+        TrustedDevice {
+            key: Bytes::from(vec![k; 32]),
+            time,
+            id: id.into(),
+            name: "x".into(),
+            platform: "linux".into(),
+        }
+    }
+
+    // A permanent password really changed on the service ends the person's
+    // trusts, and the raised floor keeps them out even when the service's
+    // older config mirrors the trust back. #1298.
+    #[test]
+    fn a_changed_permanent_password_from_the_service_ends_the_trusts() {
+        let _lock = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::new();
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+
+        let old = test_permanent_password("old-password");
+        let new = test_permanent_password("new-password");
+
+        // The person holds a trust given under the old password.
+        Config::set_permanent_password_storage_for_sync(&old.0, &old.1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let t_trust = crate::get_time();
+        Config::add_trusted_device(trusted_test_device(1, "a", t_trust));
+        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some());
+
+        // A different permanent password arrives from the service.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(
+            Config::set_permanent_password_storage_for_sync(&new.0, &new.1).unwrap(),
+            "a different password is a real change"
+        );
+        assert!(
+            Config::get_trusted_devices().is_empty(),
+            "the new password ended the trust"
+        );
+
+        // The service's older config still carries the trust; the floor keeps
+        // it out when it comes back.
+        let mut stale = Config2::get();
+        stale.trusted_devices =
+            serde_json::to_string(&[trusted_test_device(1, "a", t_trust)]).unwrap();
+        Config2::set_from_user_server(stale);
+        assert!(
+            Config::get_trusted_devices().is_empty(),
+            "a trust from before the change is not revived"
+        );
+    }
+
+    // A sync that carries no real password change leaves the trusts alone:
+    // the same stored password and salt again, or nothing where there was
+    // nothing. #1298.
+    #[test]
+    fn a_sync_without_a_real_password_change_keeps_the_trusts() {
+        let _lock = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::new();
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+
+        let pw = test_permanent_password("the-password");
+        Config::set_permanent_password_storage_for_sync(&pw.0, &pw.1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        Config::add_trusted_device(trusted_test_device(1, "a", crate::get_time()));
+        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some());
+
+        // The same stored password and salt again is not a change.
+        assert!(
+            !Config::set_permanent_password_storage_for_sync(&pw.0, &pw.1).unwrap(),
+            "the same password is not a change"
+        );
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+            "the trust survives an unchanged sync"
+        );
+
+        // Nothing sent where there is no password is not a change either.
+        // The first empty sync clears the local password; after it, an empty
+        // sync carries no change.
+        Config::set_permanent_password_storage_for_sync("", "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        Config::add_trusted_device(trusted_test_device(2, "b", crate::get_time()));
+        assert!(
+            !Config::set_permanent_password_storage_for_sync("", "").unwrap(),
+            "an empty sync where there is no password is not a change"
+        );
+        assert!(
+            Config::trusted_device_key_match("b", &[2u8; 32]).is_some(),
+            "the trust survives an empty sync"
+        );
+    }
+
+    // The person's own password change does not boomerang: after the change
+    // the person trusts a device again, and when the service echoes the same
+    // password back that later trust stays. #1298.
+    #[test]
+    fn a_persons_own_password_change_does_not_wipe_a_later_trust() {
+        let _lock = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::new();
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+
+        // The person changes the permanent password: any earlier trust ends.
+        assert!(Config::set_permanent_password("the-persons-password"));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Then trusts a device under the new password.
+        Config::add_trusted_device(trusted_test_device(1, "a", crate::get_time()));
+        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some());
+
+        // The service echoes the person's own password back: no change, and
+        // the trust given after it stays.
+        let (storage, salt) = Config::get_local_permanent_password_storage_and_salt();
+        assert!(
+            !Config::set_permanent_password_storage_for_sync(&storage, &salt).unwrap(),
+            "the person's own password comes back as no change"
+        );
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+            "a trust given after the change is not wiped"
+        );
+
+        // The service's config comes back too, with its older floor; the
+        // person keeps the later trust.
+        let mut from_service = Config2::get();
+        from_service.trusted_devices =
+            serde_json::to_string(&[trusted_test_device(1, "a", crate::get_time())]).unwrap();
+        Config2::set_from_user_server(from_service);
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+            "the later trust survives the service config"
+        );
+    }
+
+    // A floor in the future (a clock that was ahead, on either side) does not
+    // block new trusts across syncs: it drops out of the merge, so a trust
+    // given now keeps counting through a sync in each direction. #1298.
+    #[test]
+    fn a_future_floor_does_not_block_new_trusts_across_syncs() {
+        let _lock = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::new();
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2_guard = Config2StateGuard::new(Config2::default());
+
+        let future = crate::get_time() + 60 * 60 * 1000;
+        let set_own_floor = |at: i64| {
+            let mut c = CONFIG2.write().unwrap();
+            c.trusted_floor = at;
+            c.store();
+            TRUSTED_DEVICES.write().unwrap().1 = false;
+        };
+
+        // Both sides hold a future floor; a sync brings this side to a sane
+        // value (now - 1), not the future one.
+        set_own_floor(future);
+        let mut both_future = Config2::get();
+        both_future.trusted_floor = future;
+        Config2::set_from_user_server(both_future);
+
+        // A new trust given now counts.
+        Config::add_trusted_device(trusted_test_device(1, "a", crate::get_time()));
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+            "the new trust counts"
+        );
+
+        // The other side still holds the future floor; a sync in each
+        // direction leaves the trust in place.
+        let mut from_service = Config2::get();
+        from_service.trusted_floor = future;
+        Config2::set_from_user_server(from_service);
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+            "the trust survives a sync from the service"
+        );
+
+        let mut to_service = Config2::get();
+        to_service.trusted_floor = future;
+        Config2::set_from_other_process(to_service);
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_some(),
+            "the trust survives the other direction"
+        );
     }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
