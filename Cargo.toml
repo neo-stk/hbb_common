@@ -87,6 +87,7 @@ protobuf-codegen = { version = "3.7" }
 
 [dev-dependencies]
 clap = "4.5.51"
+rcgen = "0.13"
 webrtc = "0.14.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
