@@ -2152,11 +2152,11 @@ impl Config {
     /// change survives (neodeskapp/neodesk#1298).
     pub fn set_from_user_server_at_service(config: Config, config2: Config2) -> bool {
         let own_floor = CONFIG2.read().unwrap().trusted_floor;
-        let incoming_floor = config2.trusted_floor;
         let before = Self::get_local_permanent_password_storage_and_salt();
         let changed = Self::set_from_user_server(config);
         let changed2 = Config2::set_from_user_server(config2);
-        if incoming_floor <= own_floor
+        // The floor the two settled on: one from a clock ahead doesn't count
+        if CONFIG2.read().unwrap().trusted_floor <= own_floor
             && Self::get_local_permanent_password_storage_and_salt() != before
         {
             Self::clear_trusted_devices();
@@ -5199,6 +5199,19 @@ pub(crate) mod tests {
             Config::trusted_device_key_match("b", &[2u8; 32]).is_none(),
             "an older app's password change raises the floor and ends the older trust"
         );
+
+        // A floor from a clock that is ahead doesn't count, so it ends the
+        // older trust too.
+        Config::set_trusted_devices(vec![trusted_test_device(3, "c", crate::get_time())]);
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        CONFIG2.write().unwrap().trusted_floor = now - 1000;
+        assert!(Config::trusted_device_key_match("c", &[3u8; 32]).is_some());
+        let mut ahead = Config2::get();
+        ahead.trusted_floor = now + 3_600_000;
+        let mut ahead_config = Config::get();
+        ahead_config.password = "service-password-4".to_owned();
+        Config::set_from_user_server_at_service(ahead_config, ahead);
+        assert!(Config::trusted_device_key_match("c", &[3u8; 32]).is_none());
     }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
