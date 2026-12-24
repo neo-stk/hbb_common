@@ -198,7 +198,8 @@ impl WsFramedStream {
             .await??
             .map(Either::Right)
         } else {
-            let disable_nagle = false;
+            // As on the TCP connections: small messages don't wait for more
+            let disable_nagle = true;
             timeout(
                 Duration::from_millis(ms_timeout),
                 connect_async_tls_with_config(request, ws_config, disable_nagle, connector),
