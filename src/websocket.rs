@@ -355,6 +355,10 @@ impl WsFramedStream {
         self.send_timeout = ms;
     }
 
+    pub(crate) fn send_timeout(&self) -> u64 {
+        self.send_timeout
+    }
+
     #[inline]
     pub fn set_key(&mut self, key: Key) {
         self.encrypt = Some(Encrypt::new(key));
@@ -407,6 +411,22 @@ impl WsFramedStream {
             self.stream.send(msg).await?
         };
         Ok(())
+    }
+
+    /// The parts of a send, as in tcp.rs.
+    pub(crate) fn poll_send_ready(&mut self, cx: &mut Context<'_>) -> Poll<ResultType<()>> {
+        self.stream.poll_ready_unpin(cx).map_err(Into::into)
+    }
+
+    pub(crate) fn start_send_raw(&mut self, mut msg: Vec<u8>) -> ResultType<()> {
+        if let Some(key) = self.encrypt.as_mut() {
+            msg = key.enc(&msg);
+        }
+        Ok(self.stream.start_send_unpin(WsMessage::Binary(msg.into()))?)
+    }
+
+    pub(crate) fn poll_send_flush(&mut self, cx: &mut Context<'_>) -> Poll<ResultType<()>> {
+        self.stream.poll_flush_unpin(cx).map_err(Into::into)
     }
 
     #[inline]

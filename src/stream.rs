@@ -2,7 +2,10 @@ use crate::{bail, tcp, websocket, ResultType};
 #[cfg(feature = "webrtc")]
 use crate::webrtc;
 use sodiumoxide::crypto::secretbox::Key;
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    task::{Context, Poll},
+};
 use tokio::net::TcpStream;
 
 // support Websocket and tcp.
@@ -156,6 +159,44 @@ impl Stream {
             Self::WebRTC(s) => s.next().await,
             Self::WebSocket(ws) => ws.next().await,
             Self::Tcp(tcp) => tcp.next().await,
+        }
+    }
+
+    /// The time a send may take in milliseconds, 0 without a limit.
+    pub(crate) fn send_timeout(&self) -> u64 {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Self::WebRTC(_) => 0,
+            Self::WebSocket(ws) => ws.send_timeout(),
+            Self::Tcp(tcp) => tcp.3,
+        }
+    }
+
+    /// The parts of a send for duplex.rs, which handles WebRTC itself.
+    pub(crate) fn poll_send_ready(&mut self, cx: &mut Context<'_>) -> Poll<ResultType<()>> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Self::WebRTC(_) => Poll::Ready(Ok(())),
+            Self::WebSocket(ws) => ws.poll_send_ready(cx),
+            Self::Tcp(tcp) => tcp.poll_send_ready(cx),
+        }
+    }
+
+    pub(crate) fn start_send_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Self::WebRTC(_) => bail!("duplex.rs sends on a WebRTC stream itself"),
+            Self::WebSocket(ws) => ws.start_send_raw(msg),
+            Self::Tcp(tcp) => tcp.start_send_raw(msg),
+        }
+    }
+
+    pub(crate) fn poll_send_flush(&mut self, cx: &mut Context<'_>) -> Poll<ResultType<()>> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Self::WebRTC(_) => Poll::Ready(Ok(())),
+            Self::WebSocket(ws) => ws.poll_send_flush(cx),
+            Self::Tcp(tcp) => tcp.poll_send_flush(cx),
         }
     }
 

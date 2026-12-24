@@ -265,6 +265,23 @@ impl FramedStream {
         Ok(())
     }
 
+    /// The parts of a send for duplex.rs: ready for a message, take it (and
+    /// encrypt it), write out what was taken.
+    pub(crate) fn poll_send_ready(&mut self, cx: &mut Context<'_>) -> Poll<ResultType<()>> {
+        SinkExt::<Bytes>::poll_ready_unpin(&mut self.0, cx).map_err(Into::into)
+    }
+
+    pub(crate) fn start_send_raw(&mut self, mut msg: Vec<u8>) -> ResultType<()> {
+        if let Some(key) = self.2.as_mut() {
+            msg = key.enc(&msg);
+        }
+        Ok(self.0.start_send_unpin(Bytes::from(msg))?)
+    }
+
+    pub(crate) fn poll_send_flush(&mut self, cx: &mut Context<'_>) -> Poll<ResultType<()>> {
+        SinkExt::<Bytes>::poll_flush_unpin(&mut self.0, cx).map_err(Into::into)
+    }
+
     #[inline]
     pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
         let mut res = self.0.next().await;
