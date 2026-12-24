@@ -352,6 +352,10 @@ pub struct Start {
     pub second_factor: Option<SecondFactor>,
     /// The NeoDesk account of the caller when the server vouched for it.
     pub operator: String,
+    /// Where a tunnel leads as the device sees it, `host:port`; empty for
+    /// every other kind.
+    #[serde(default)]
+    pub target: String,
 }
 
 /// A file transfer job of a session, written when it ended: one or many
@@ -382,6 +386,9 @@ pub enum DeviceEvent {
         session: Session,
         duration_s: u64,
         reason: EndReason,
+        /// How many connections a tunnel carried; None for every other kind.
+        #[serde(default)]
+        connections: Option<u64>,
     },
     SessionRefused {
         session: Session,
@@ -871,14 +878,19 @@ pub fn line(record: &Record, ctx: &Context, event_id: &str) -> Result<String, Li
                 b.text(ACTOR, "kind", "operator");
                 b.text(ACTOR, "name", &start.operator);
             }
+            b.text(SESSION, "target", &start.target);
         }
         SessionEnded {
             session: s,
             duration_s,
             reason,
+            connections,
         } => {
             session(&mut b, s);
             b.number(SESSION, "duration_s", *duration_s);
+            if let Some(connections) = connections {
+                b.number(SESSION, "connections", *connections);
+            }
             b.text(EVENT, "reason", &snake(reason));
         }
         SessionRefused { session: s, reason } => {

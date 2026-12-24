@@ -62,6 +62,9 @@ message DisplayInfo {
 message PortForward {
   string host = 1;
   int32 port = 2;
+  // The controller can carry every connection of the tunnel in this session
+  // (PortForwardChannel).
+  bool multiplex = 3;
   // NeoDesk: the controller can keep the message channel for the tunnel
   // (the client's src/tunnel_frames.rs) instead of raw mode.
   bool nd_frames = 1001;
@@ -117,6 +120,9 @@ message ChatMessage { string text = 1; }
 message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
+  // This session carries every connection of the tunnel, as the controller
+  // asked with PortForward.multiplex.
+  bool port_forward_mux = 3;
   // NeoDesk: this tunnel keeps the message channel, as the controller
   // asked with PortForward.nd_frames.
   bool nd_tunnel_frames = 1001;
@@ -997,6 +1003,47 @@ message TerminalResponse {
   }
 }
 
+message PortForwardOpen {
+  int32 channel_id = 1;
+  string host = 2;
+  int32 port = 3;
+  uint32 window = 4;
+}
+
+message PortForwardOpened {
+  int32 channel_id = 1;
+  bool success = 2;
+  string message = 3;
+  uint32 window = 4;
+}
+
+message PortForwardData {
+  int32 channel_id = 1;
+  bytes data = 2;
+}
+
+message PortForwardClose {
+  int32 channel_id = 1;
+}
+
+message PortForwardWindowUpdate {
+  int32 channel_id = 1;
+  uint32 add = 2;
+}
+
+// One connection of a tunnel within a session. `open` only travels from the
+// controller to the device, `opened` only back; a frame in the wrong
+// direction is ignored.
+message PortForwardChannel {
+  oneof union {
+    PortForwardOpen open = 1;
+    PortForwardOpened opened = 2;
+    PortForwardData data = 3;
+    PortForwardClose close = 4;
+    PortForwardWindowUpdate window_update = 5;
+  }
+}
+
 message Message {
   oneof union {
     SignedId signed_id = 3;
@@ -1029,8 +1076,9 @@ message Message {
     ScreenshotResponse screenshot_response= 30;
     TerminalAction terminal_action = 31;
     TerminalResponse terminal_response = 32;
+    PortForwardChannel port_forward_channel = 33;
     // Auto login: the device types the password, only at its sign-in or lock
-    // screen. 33 is RustDesk's port_forward_channel.
+    // screen.
     OSLogin os_login = 34;
   }
 }

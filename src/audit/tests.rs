@@ -71,6 +71,7 @@ fn samples_of(variant: &str) -> Vec<DeviceEvent> {
                 let_in: LetIn::Unattended,
                 second_factor: Some(SecondFactor::Totp),
                 operator: "ana".to_owned(),
+                target: "10.0.0.5:3389".to_owned(),
             }),
             SessionStarted(Start {
                 session: Session {
@@ -86,6 +87,7 @@ fn samples_of(variant: &str) -> Vec<DeviceEvent> {
                 let_in: LetIn::Unknown,
                 second_factor: None,
                 operator: String::new(),
+                target: String::new(),
             }),
         ],
         "session_ended" => vec![
@@ -93,11 +95,13 @@ fn samples_of(variant: &str) -> Vec<DeviceEvent> {
                 session: s(),
                 duration_s: 754,
                 reason: EndReason::PeerLeft,
+                connections: Some(12),
             },
             SessionEnded {
                 session: s(),
                 duration_s: 30,
                 reason: EndReason::SessionHostStopped,
+                connections: None,
             },
         ],
         "session_refused" => vec![
