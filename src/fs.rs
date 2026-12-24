@@ -1203,6 +1203,10 @@ impl TransferJob {
     }
 
     async fn set_stream_offset(&mut self, file_num: usize, offset: u64) {
+        // The number of a finished job is one past its last file
+        if file_num >= self.files.len() {
+            return;
+        }
         if let DataSource::FilePath(p) = &self.data_source {
             let entry = &self.files[file_num];
             let Some(path) = self.resolve_entry_path(p, &entry.name) else {
@@ -1738,6 +1742,31 @@ mod tests {
         let digest = FileTransferDigest { file_size: 8, ..digest };
         let confirmation = is_write_need_confirmation(false, file.to_str().unwrap(), &digest);
         assert!(matches!(confirmation, Ok(DigestCheckResult::NeedConfirm(d)) if !d.is_identical));
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_past_the_last_file_changes_nothing() {
+        let tmp_root = TestTempDir::new("neodesk_confirm_past_the_end");
+        std::fs::create_dir_all(&tmp_root.path).unwrap();
+        let path = tmp_root.join("one.txt");
+        std::fs::write(&path, b"content").unwrap();
+        let mut job = TransferJob::new_read(
+            1,
+            JobType::Generic,
+            "".to_owned(),
+            DataSource::FilePath(path),
+            0,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        job.file_num = job.files.len() as i32;
+        let mut confirm = FileTransferSendConfirmRequest::new();
+        confirm.file_num = job.file_num;
+        confirm.set_offset_blk(3);
+        assert!(job.confirm(&confirm).await);
+        assert_eq!(job.transferred, 0);
     }
 
     #[test]
