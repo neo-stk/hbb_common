@@ -2633,7 +2633,7 @@ impl Config {
             let mut devices: Vec<TrustedDevice> =
                 serde_json::from_str(&devices).unwrap_or_default();
             let len = devices.len();
-            devices.retain(|d| !d.outdate());
+            devices.retain(|d| d.valid());
             if store || devices.len() != len {
                 Self::set_trusted_devices(devices.clone());
             }
@@ -2645,7 +2645,7 @@ impl Config {
     }
 
     fn set_trusted_devices(mut trusted_devices: Vec<TrustedDevice>) {
-        trusted_devices.retain(|d| !d.outdate());
+        trusted_devices.retain(|d| d.valid());
         let devices = serde_json::to_string(&trusted_devices).unwrap_or_default();
         let max_len = 1024 * 1024;
         if devices.bytes().len() > max_len {
@@ -2659,16 +2659,56 @@ impl Config {
         *TRUSTED_DEVICES.write().unwrap() = (trusted_devices, true);
     }
 
+    /// At most this many trusted entries per caller id, so several accounts on
+    /// one computer (one id, a name each) keep their own; the oldest goes when
+    /// the list for an id is full.
+    pub const MAX_TRUSTED_PER_ID: usize = 10;
+
     pub fn add_trusted_device(device: TrustedDevice) {
         let mut devices = Self::get_trusted_devices();
-        devices.retain(|d| d.hwid != device.hwid);
+        // One entry per caller id and name: the same account trusting this
+        // device again (it lost its key, or the device replaced it) replaces
+        // its old key, so the list shows one row per computer and account, and
+        // removing that row takes its key out. Other accounts on the same
+        // computer (a different name) keep their own (#1298).
+        devices.retain(|d| !(d.id == device.id && d.name == device.name));
+        let drop: Vec<Bytes> = {
+            let mut same: Vec<&TrustedDevice> =
+                devices.iter().filter(|d| d.id == device.id).collect();
+            if same.len() + 1 > Self::MAX_TRUSTED_PER_ID {
+                same.sort_by_key(|d| d.time);
+                same.iter()
+                    .take(same.len() + 1 - Self::MAX_TRUSTED_PER_ID)
+                    .map(|d| d.key.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
+        if !drop.is_empty() {
+            devices.retain(|d| !drop.contains(&d.key));
+        }
         devices.push(device);
         Self::set_trusted_devices(devices);
     }
 
-    pub fn remove_trusted_devices(hwids: &Vec<Bytes>) {
+    /// The stored trust key for caller `id` that equals `key`, when a valid
+    /// entry has it; None otherwise. The login checks the key the caller sent
+    /// is one this device trusts for that id, which lets several accounts on
+    /// one computer each prove with their own key (neodeskapp/neodesk#1298).
+    pub fn trusted_device_key_match(id: &str, key: &[u8]) -> Option<Bytes> {
+        if key.is_empty() {
+            return None;
+        }
+        Self::get_trusted_devices()
+            .into_iter()
+            .find(|d| d.valid() && d.id == id && d.key.as_ref() == key)
+            .map(|d| d.key)
+    }
+
+    pub fn remove_trusted_devices(keys: &Vec<Bytes>) {
         let mut devices = Self::get_trusted_devices();
-        devices.retain(|d| !hwids.contains(&d.hwid));
+        devices.retain(|d| !keys.contains(&d.key));
         Self::set_trusted_devices(devices);
     }
 
@@ -2743,7 +2783,7 @@ impl PeerConfig {
                     decrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION);
                 config.password = password;
                 store = store || store2;
-                for opt in ["rdp_password", "os-username", "os-password"] {
+                for opt in ["rdp_password", "os-username", "os-password", "nd-trusted-secret"] {
                     if let Some(v) = config.options.get_mut(opt) {
                         let (encrypted, _, store2) =
                             decrypt_str_or_original(v, PASSWORD_ENC_VERSION);
@@ -2777,7 +2817,7 @@ impl PeerConfig {
         let mut config = self.clone();
         config.password =
             encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
-        for opt in ["rdp_password", "os-username", "os-password"] {
+        for opt in ["rdp_password", "os-username", "os-password", "nd-trusted-secret"] {
             if let Some(v) = config.options.get_mut(opt) {
                 *v = encrypt_str_or_original(v, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN)
             }
@@ -3927,7 +3967,12 @@ impl Group {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct TrustedDevice {
-    pub hwid: Bytes,
+    /// The caller's trust public key (Ed25519), v2 (neodeskapp/neodesk#1298).
+    /// A login proves a trusted device with a signature this key checks, so
+    /// the ID, name and platform below are for the list only, not proof. An
+    /// entry from v1 has no key and so is dropped on the first read.
+    #[serde(default)]
+    pub key: Bytes,
     pub time: i64,
     pub id: String,
     pub name: String,
@@ -3938,6 +3983,11 @@ impl TrustedDevice {
     pub fn outdate(&self) -> bool {
         const DAYS_90: i64 = 90 * 24 * 60 * 60 * 1000;
         self.time + DAYS_90 < crate::get_time()
+    }
+
+    /// Whether this entry still counts: it has a v2 key and is not outdated.
+    pub fn valid(&self) -> bool {
+        !self.key.is_empty() && !self.outdate()
     }
 }
 
@@ -4562,6 +4612,90 @@ impl Status {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Trusted devices v2 (neodeskapp/neodesk#1298): an entry counts only with
+    /// a key and inside 90 days. A v1 entry (no key) and an expired one do not,
+    /// and removing by key takes an entry out.
+    #[test]
+    fn a_trusted_device_counts_only_with_a_key_inside_90_days() {
+        let _lock = config_state_test_lock();
+        Config::clear_trusted_devices();
+        let now = crate::get_time();
+        let dev = |k: u8, id: &str, name: &str, time: i64| TrustedDevice {
+            key: Bytes::from(vec![k; 32]),
+            time,
+            id: id.into(),
+            name: name.into(),
+            platform: "linux".into(),
+        };
+
+        // A fresh v2 entry is found by its id and key; a v1 (no key) and an
+        // expired one are dropped and never found.
+        Config::add_trusted_device(dev(1, "a", "alice", now));
+        assert_eq!(
+            Config::trusted_device_key_match("a", &[1u8; 32]),
+            Some(Bytes::from(vec![1u8; 32]))
+        );
+        Config::add_trusted_device(TrustedDevice { key: Bytes::new(), ..dev(0, "v1", "x", now) });
+        Config::add_trusted_device(dev(9, "old", "x", now - 91 * 24 * 60 * 60 * 1000));
+        assert!(
+            Config::get_trusted_devices().iter().all(|d| d.id != "v1"),
+            "a v1 entry without a key is dropped"
+        );
+        assert_eq!(
+            Config::trusted_device_key_match("old", &[9u8; 32]),
+            None,
+            "an entry past 90 days"
+        );
+
+        // Two accounts (two names) on one computer keep both, and a login
+        // matches the key it sent, not just any of the id's keys.
+        Config::add_trusted_device(dev(2, "a", "bob", now));
+        assert_eq!(Config::get_trusted_devices().iter().filter(|d| d.id == "a").count(), 2);
+        assert_eq!(
+            Config::trusted_device_key_match("a", &[2u8; 32]),
+            Some(Bytes::from(vec![2u8; 32]))
+        );
+        assert_eq!(Config::trusted_device_key_match("a", &[7u8; 32]), None, "a key never trusted");
+
+        // The same account trusting again with a new key replaces its row, it
+        // does not add a second: alice's key becomes 3, bob's stays.
+        Config::add_trusted_device(dev(3, "a", "alice", now + 1));
+        let alice: Vec<u8> = Config::get_trusted_devices()
+            .into_iter()
+            .filter(|d| d.id == "a" && d.name == "alice")
+            .map(|d| d.key[0])
+            .collect();
+        assert_eq!(alice, vec![3], "one row per account, its key replaced");
+        assert_eq!(Config::get_trusted_devices().iter().filter(|d| d.id == "a").count(), 2);
+
+        // At most ten accounts per id; the oldest goes. alice and bob are the
+        // oldest, so adding ten more names (keys 10..=19) drops them.
+        for k in 10u8..20 {
+            Config::add_trusted_device(dev(k, "a", &format!("n{k}"), now + 100 + k as i64));
+        }
+        assert_eq!(
+            Config::get_trusted_devices().iter().filter(|d| d.id == "a").count(),
+            Config::MAX_TRUSTED_PER_ID
+        );
+        assert!(
+            Config::trusted_device_key_match("a", &[3u8; 32]).is_none(),
+            "the oldest account is dropped"
+        );
+        assert!(
+            Config::trusted_device_key_match("a", &[19u8; 32]).is_some(),
+            "the newest account is kept"
+        );
+
+        // A different id is independent, and remove by key takes only that one.
+        Config::add_trusted_device(dev(1, "b", "alice", now));
+        assert_eq!(
+            Config::trusted_device_key_match("b", &[1u8; 32]),
+            Some(Bytes::from(vec![1u8; 32]))
+        );
+        Config::remove_trusted_devices(&vec![Bytes::from(vec![1u8; 32])]);
+        assert_eq!(Config::trusted_device_key_match("b", &[1u8; 32]), None, "removed by key");
+        Config::clear_trusted_devices();
+    }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
     /// Held by every test that changes the process-wide config, also in
