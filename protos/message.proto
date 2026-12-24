@@ -104,6 +104,14 @@ message LoginRequest {
   // NeoDesk: the caller secret of the RelayResponse, which the controlled
   // side hands to the server's caller check.
   string nd_caller_secret = 1001;
+  // NeoDesk trusted devices v2 (neodeskapp/neodesk#1298): the caller's trust
+  // public key for this device and a signature over this session, which
+  // prove a trusted device instead of the claimed hwid. nd_trusted_proof
+  // signs a binding of both sides' handshake of this session (the device's
+  // signed_id and the caller's key reply), so it is worth nothing on another
+  // session or device.
+  bytes nd_trusted_key = 1002;
+  bytes nd_trusted_proof = 1003;
 }
 
 message Terminal {
@@ -113,6 +121,10 @@ message Terminal {
 message Auth2FA {
   string code = 1;
   bytes hwid = 2;
+  // NeoDesk trusted devices v2: when the person ticks "Trust this device",
+  // the caller's trust public key for this device; the device keeps it and
+  // asks for a signature over the session next time instead of the hwid.
+  bytes nd_trusted_key = 1001;
 }
 
 message ChatMessage { string text = 1; }
@@ -172,6 +184,11 @@ message LoginResponse {
     PeerInfo peer_info = 2;
   }
   bool enable_trusted_devices = 3;
+  // NeoDesk trusted devices v2 (neodeskapp/neodesk#1298): the device checks a
+  // signed-session proof, not the v1 hwid. enable_trusted_devices above is the
+  // v1 field a 1.6.1 or RustDesk device also sets, so the caller shows "Trust
+  // this device" only when this is set.
+  bool nd_trusted_device_v2 = 1001;
 }
 
 message TouchScaleUpdate {
