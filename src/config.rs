@@ -770,6 +770,16 @@ impl Config2 {
             // The file's secret options stay as they are (L442)
             keep_secret_options(&mut config.options, &stored.options);
         }
+        if !Config::holds_secrets() && !Config::secrets_in_memory() {
+            // A process that holds no secrets (the person's window) shares this
+            // file with the session host, which owns the trusted list. The
+            // window keeps the file's list and the later floor, so changing a
+            // setting can't drop a trust the session host added or bring a
+            // removed one back (#1298).
+            config.trusted_devices = stored.trusted_devices.clone();
+            config.trusted_floor =
+                Self::merge_trusted_floor(config.trusted_floor, stored.trusted_floor);
+        }
         Config::store_(&config, "2");
     }
 
@@ -2155,10 +2165,12 @@ impl Config {
         let before = Self::get_local_permanent_password_storage_and_salt();
         let changed = Self::set_from_user_server(config);
         let changed2 = Config2::set_from_user_server(config2);
+        let after = Self::get_local_permanent_password_storage_and_salt();
+        // A salt made for the first time, with no password before or after, is
+        // no password change (#1298).
+        let password_changed = after != before && !(before.0.is_empty() && after.0.is_empty());
         // The floor the two settled on: one from a clock ahead doesn't count
-        if CONFIG2.read().unwrap().trusted_floor <= own_floor
-            && Self::get_local_permanent_password_storage_and_salt() != before
-        {
+        if CONFIG2.read().unwrap().trusted_floor <= own_floor && password_changed {
             Self::clear_trusted_devices();
         }
         changed || changed2
@@ -2718,16 +2730,20 @@ impl Config {
         }
         let mut devices: Vec<TrustedDevice> = serde_json::from_str(&decrypted).unwrap_or_default();
         let len = devices.len();
-        // A trust from at or before the floor no longer counts: a permanent
-        // password change or "remove all" moved the floor past it (#1298).
-        devices.retain(|d| d.valid() && d.time > floor);
+        // What stays in the file: a v2 key and inside 90 days. A future-dated
+        // entry stays, so a clock behind doesn't delete it for good (#1298).
+        devices.retain(|d| d.valid());
         let rewrite = store || devices.len() != len;
-        *TRUSTED_DEVICES.write().unwrap() = (devices.clone(), true);
+        // What counts now: not in the future and after the floor, which a
+        // password change or "remove all" moved past the old trusts (#1298).
+        let counting: Vec<TrustedDevice> =
+            devices.iter().filter(|d| d.counts(floor)).cloned().collect();
+        *TRUSTED_DEVICES.write().unwrap() = (counting.clone(), true);
         drop(config2);
         if rewrite {
-            Self::set_trusted_devices(devices.clone());
+            Self::set_trusted_devices(devices);
         }
-        devices
+        counting
     }
 
     fn set_trusted_devices(mut trusted_devices: Vec<TrustedDevice>) {
@@ -2742,6 +2758,10 @@ impl Config {
         let mut config = CONFIG2.write().unwrap();
         config.trusted_devices = devices;
         config.store();
+        // The cache holds what counts now, like get_trusted_devices: the file
+        // keeps a future-dated entry, but it does not count (#1298).
+        let floor = config.trusted_floor;
+        trusted_devices.retain(|d| d.counts(floor));
         *TRUSTED_DEVICES.write().unwrap() = (trusted_devices, true);
     }
 
@@ -4097,11 +4117,18 @@ impl TrustedDevice {
         self.time + DAYS_90 < crate::get_time()
     }
 
-    /// Whether this entry still counts: it has a v2 key, is not outdated, and
-    /// is not dated in the future. A future time would sit above the floor and
-    /// so survive a password change, so it does not count (#1298).
+    /// Whether this entry still belongs in the file: it has a v2 key and is not
+    /// outdated. A future-dated one stays (a clock behind must not delete it);
+    /// whether it counts now is a separate check (#1298).
     pub fn valid(&self) -> bool {
-        !self.key.is_empty() && !self.outdate() && self.time <= crate::get_time()
+        !self.key.is_empty() && !self.outdate()
+    }
+
+    /// Whether this entry counts now: valid, not dated in the future (a future
+    /// time would sit above the floor and survive a password change), and after
+    /// the floor (#1298).
+    pub fn counts(&self, floor: i64) -> bool {
+        self.valid() && self.time <= crate::get_time() && self.time > floor
     }
 }
 
@@ -5212,6 +5239,82 @@ pub(crate) mod tests {
         ahead_config.password = "service-password-4".to_owned();
         Config::set_from_user_server_at_service(ahead_config, ahead);
         assert!(Config::trusted_device_key_match("c", &[3u8; 32]).is_none());
+    }
+
+    // The person's window and their session host share one settings file. A
+    // window that holds no secrets keeps the file's trusted list when it stores
+    // a setting, so it can't drop a trust the session host added or bring a
+    // removed one back. #1298.
+    #[test]
+    fn an_older_window_copy_keeps_the_files_trusted_list() {
+        let _lock = config_state_test_lock();
+        let _file = ConfigFileRestoreGuard::new(Config::file());
+        let _file2 = ConfigFileRestoreGuard::new(Config2::file());
+        let _key = KeyPairCacheGuard::new();
+        let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2 = Config2StateGuard::new(Config2::default());
+        let _holder = SecretsHolderGuard;
+        let now = crate::get_time();
+
+        // Read the list back from the file, as a restart or the session host
+        // would.
+        let file_has = |k: u8, id: &str| {
+            Config2::set(Config2::load());
+            *TRUSTED_DEVICES.write().unwrap() = Default::default();
+            Config::trusted_device_key_match(id, &[k; 32]).is_some()
+        };
+        // A window holds no secrets and stores a setting with its own list.
+        let window_stores_a_setting = |own: Config2| {
+            Config::set_holds_secrets(false);
+            Config2::set(own);
+            *TRUSTED_DEVICES.write().unwrap() = Default::default();
+            Config::set_option("nd-trusted-window-test".to_owned(), crate::get_time().to_string());
+            Config::set_holds_secrets(true);
+        };
+
+        // A new trust is not lost: the window loaded an empty list, the session
+        // host then wrote A, and the window stores a setting.
+        Config::set_holds_secrets(true);
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        let stale_empty = Config2::get();
+        Config::add_trusted_device(trusted_test_device(1, "a", now));
+        window_stores_a_setting(stale_empty);
+        assert!(file_has(1, "a"), "a new trust survives a window storing a setting");
+
+        // A removed trust does not come back: the window still holds A, the
+        // session host removed it, and the window stores a setting.
+        Config::set_holds_secrets(true);
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        let stale_with_a = Config2::get();
+        Config::remove_trusted_devices(&vec![Bytes::from(vec![1u8; 32])]);
+        assert!(!file_has(1, "a"));
+        window_stores_a_setting(stale_with_a);
+        assert!(
+            !file_has(1, "a"),
+            "a removed trust is not brought back by a window storing a setting"
+        );
+    }
+
+    // A future-dated entry (a clock behind) does not count, but stays in the
+    // file, so correcting the clock does not lose it. #1298.
+    #[test]
+    fn a_future_dated_trust_stays_in_the_file_but_does_not_count() {
+        let _lock = config_state_test_lock();
+        let _state2 = Config2StateGuard::new(Config2::default());
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        let now = crate::get_time();
+        Config::set_trusted_devices(vec![trusted_test_device(1, "a", now + 3_600_000)]);
+        assert!(
+            Config::trusted_device_key_match("a", &[1u8; 32]).is_none(),
+            "a future-dated entry does not count"
+        );
+        // A read does not rewrite it away.
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        let _ = Config::get_trusted_devices();
+        let (json, _, _) =
+            decrypt_str_or_original(&Config2::get().trusted_devices, PASSWORD_ENC_VERSION);
+        let stored: Vec<TrustedDevice> = serde_json::from_str(&json).unwrap_or_default();
+        assert_eq!(stored.len(), 1, "the future-dated entry stays in the file");
     }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
