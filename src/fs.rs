@@ -710,26 +710,38 @@ impl TransferJob {
         }
     }
 
+    /// Puts the received file in its place.
     pub fn modify_time(&self) {
+        if let Err(err) = self.finish_upload_file() {
+            log::error!("{err}");
+        }
+    }
+
+    /// Puts the received file in its place and says when that failed, so the
+    /// other computer isn't told that a file arrived which still has its
+    /// temporary name.
+    pub fn finish_upload_file(&self) -> ResultType<()> {
         if self.r#type == JobType::Printer {
-            return;
+            return Ok(());
         }
         // Nothing of the file was written: a partial download beside it is
         // left from an earlier transfer and must not take its place.
         if self.data_stream.is_none() {
-            return;
+            return Ok(());
         }
         if let DataSource::FilePath(p) = &self.data_source {
             let file_num = self.file_num as usize;
             if file_num < self.files.len() {
                 let entry = &self.files[file_num];
                 let Some(path) = self.resolve_entry_path(p, &entry.name) else {
-                    return;
+                    return Ok(());
                 };
                 let download_path = format!("{}.download", get_string(&path));
                 let digest_path = format!("{}.digest", get_string(&path));
                 std::fs::remove_file(digest_path).ok();
-                std::fs::rename(download_path, &path).ok();
+                if let Err(err) = std::fs::rename(download_path, &path) {
+                    bail!("Failed to save {}: {}", get_string(&path), err);
+                }
                 filetime::set_file_mtime(
                     &path,
                     filetime::FileTime::from_unix_time(entry.modified_time as _, 0),
@@ -737,6 +749,7 @@ impl TransferJob {
                 .ok();
             }
         }
+        Ok(())
     }
 
     pub fn remove_download_file(&self) {
@@ -846,6 +859,11 @@ impl TransferJob {
                 .write_all(&block.data)
                 .await?;
             self.finished_size += block.data.len() as u64;
+        }
+        // A write to a file goes on in the background. Wait for it, so that an
+        // error of the last block isn't lost and the file is complete.
+        if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
+            file.flush().await?;
         }
         self.transferred += block.data.len() as u64;
         Ok(())
@@ -1352,18 +1370,29 @@ pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> 
     jobs.iter().find(|x| x.id() == id)
 }
 
-async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut crate::Stream) -> ResultType<()> {
+/// Opens the next file of each job. A job whose file can't be opened is taken
+/// out and returned: the other computer drops it on the error and would never
+/// confirm the next file, which held up every later job.
+async fn init_jobs(
+    jobs: &mut Vec<TransferJob>,
+    stream: &mut crate::Stream,
+) -> ResultType<Vec<FinishedReadJob>> {
+    let mut failed = Vec::new();
     for job in jobs.iter_mut() {
         if job.is_last_job {
             continue;
         }
         if let Err(err) = job.init_data_stream(stream).await {
+            failed.push(FinishedReadJob::failed(job, &err));
             stream
                 .send(&new_error(job.id(), err, job.file_num()))
                 .await?;
         }
     }
-    Ok(())
+    for job in &failed {
+        let _ = remove_job(job.id, jobs);
+    }
+    Ok(failed)
 }
 
 pub async fn handle_read_jobs(
@@ -1383,23 +1412,36 @@ pub struct FinishedReadJob {
     pub error: Option<String>,
 }
 
+impl FinishedReadJob {
+    fn failed(job: &TransferJob, err: &anyhow::Error) -> Self {
+        Self {
+            id: job.id(),
+            bytes: job.finished_size(),
+            files: job.files().len(),
+            error: Some(err.to_string()),
+        }
+    }
+}
+
 /// [`handle_read_jobs`], also naming the jobs that ended, for the device
 /// audit file.
 pub async fn handle_read_jobs_finished(
     jobs: &mut Vec<TransferJob>,
     stream: &mut crate::Stream,
 ) -> ResultType<(String, Vec<FinishedReadJob>)> {
-    init_jobs(jobs, stream).await?;
+    let mut ended = init_jobs(jobs, stream).await?;
 
     let mut job_log = Default::default();
     let mut finished = Vec::new();
-    let mut ended = Vec::new();
     for job in jobs.iter_mut() {
         if job.is_last_job {
             continue;
         }
         match job.read().await {
             Err(err) => {
+                // As in init_jobs: the other computer drops the job
+                finished.push(job.id());
+                ended.push(FinishedReadJob::failed(job, &err));
                 stream
                     .send(&new_error(job.id(), err, job.file_num()))
                     .await?;
@@ -1977,5 +2019,82 @@ mod tests {
             .set_files(vec![new_file_entry(r"\\?\C:\Windows\Temp\x.txt")])
             .expect_err("verbatim drive absolute path must be rejected");
         assert_err_contains(err, "absolute path");
+    }
+
+    // After the listing, a file of job 1 is replaced by a directory, which opens on unix and
+    // fails to read, and the first files of jobs 2 and 3 are removed, so they fail to open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_file_does_not_hold_up_later_jobs() {
+        let root = TestTempDir::new("rd_read_error");
+        let mut jobs = Vec::new();
+        for (id, dir) in [(1, "one"), (2, "two"), (3, "three"), (4, "four")] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for name in ["a", "b", "c"] {
+                std::fs::write(root.join(dir).join(name), name).unwrap();
+            }
+            let source = DataSource::FilePath(root.join(dir));
+            let job = TransferJob::new_read(
+                id,
+                JobType::Generic,
+                String::new(),
+                source,
+                0,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+            jobs.push(job);
+        }
+        let unreadable = root.join("one").join(&jobs[0].files()[1].name);
+        std::fs::remove_file(&unreadable).unwrap();
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::remove_file(root.join("two").join(&jobs[1].files()[0].name)).unwrap();
+        std::fs::remove_file(root.join("three").join(&jobs[2].files()[0].name)).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, server_peer) = listener.accept().await.unwrap();
+        let mut host =
+            crate::Stream::Tcp(crate::tcp::FramedStream::from(server, server_peer));
+        let mut peer = crate::Stream::Tcp(crate::tcp::FramedStream::from(client, addr));
+        let mut ended = Vec::new();
+        for _ in 0..50 {
+            handle_read_jobs(&mut jobs, &mut host).await.unwrap();
+            while let Some(Ok(bytes)) = peer.next_timeout(5).await {
+                let msg =
+                    <Message as crate::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
+                let Some(message::Union::FileResponse(response)) = msg.union else {
+                    continue;
+                };
+                match response.union {
+                    // Like the controller, which drops a job on its first error.
+                    Some(file_response::Union::Digest(d))
+                        if !ended.iter().any(|(id, _)| *id == d.id) =>
+                    {
+                        if let Some(job) = jobs.iter_mut().find(|job| job.id() == d.id) {
+                            job.confirm(&FileTransferSendConfirmRequest {
+                                id: d.id,
+                                file_num: d.file_num,
+                                union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(
+                                    0,
+                                )),
+                                ..Default::default()
+                            })
+                            .await;
+                        }
+                    }
+                    Some(file_response::Union::Error(e)) => ended.push((e.id, "failed")),
+                    Some(file_response::Union::Done(d)) => ended.push((d.id, "done")),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            ended,
+            [(2, "failed"), (3, "failed"), (1, "failed"), (4, "done")]
+        );
     }
 }
