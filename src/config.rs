@@ -784,6 +784,11 @@ impl Config2 {
         if *current == cfg {
             return false;
         }
+        // Drop the trusted-devices read cache when the list changes, so the
+        // next read comes from the new config (neodeskapp/neodesk#1298).
+        if current.trusted_devices != cfg.trusted_devices {
+            TRUSTED_DEVICES.write().unwrap().1 = false;
+        }
         *current = cfg;
         current.store();
         true
@@ -812,6 +817,16 @@ impl Config2 {
         keep_secret_options(&mut cfg.options, &own.options);
         keep_host_options(&mut cfg.options, &own.options);
         cfg.unlock_pin = own.unlock_pin.clone();
+        Self::set_locked(&mut own, cfg)
+    }
+
+    /// Takes a config2 the service sent, like [`Config2::set`], but keeps this
+    /// process's own trusted devices: the signed-in person's list is the one
+    /// that counts, and the service only mirrors it, so it never writes the
+    /// list back (neodeskapp/neodesk#1298).
+    pub fn set_from_user_server(mut cfg: Config2) -> bool {
+        let mut own = CONFIG2.write().unwrap();
+        cfg.trusted_devices = own.trusted_devices.clone();
         Self::set_locked(&mut own, cfg)
     }
 }
@@ -2627,21 +2642,26 @@ impl Config {
         if synced {
             return devices;
         }
-        let devices = CONFIG2.read().unwrap().trusted_devices.clone();
-        let (devices, succ, store) = decrypt_str_or_original(&devices, PASSWORD_ENC_VERSION);
-        if succ {
-            let mut devices: Vec<TrustedDevice> =
-                serde_json::from_str(&devices).unwrap_or_default();
-            let len = devices.len();
-            devices.retain(|d| d.valid());
-            if store || devices.len() != len {
-                Self::set_trusted_devices(devices.clone());
-            }
-            *TRUSTED_DEVICES.write().unwrap() = (devices.clone(), true);
-            devices
-        } else {
-            Default::default()
+        // Fill the cache while still holding the read lock on CONFIG2, in the
+        // same lock order as set_locked, so a set in between leaves the cache
+        // stale rather than refilled with the old list. set_trusted_devices
+        // takes the write lock, so it runs only after the read lock is let go.
+        let config2 = CONFIG2.read().unwrap();
+        let (decrypted, succ, store) =
+            decrypt_str_or_original(&config2.trusted_devices, PASSWORD_ENC_VERSION);
+        if !succ {
+            return Default::default();
         }
+        let mut devices: Vec<TrustedDevice> = serde_json::from_str(&decrypted).unwrap_or_default();
+        let len = devices.len();
+        devices.retain(|d| d.valid());
+        let rewrite = store || devices.len() != len;
+        *TRUSTED_DEVICES.write().unwrap() = (devices.clone(), true);
+        drop(config2);
+        if rewrite {
+            Self::set_trusted_devices(devices.clone());
+        }
+        devices
     }
 
     fn set_trusted_devices(mut trusted_devices: Vec<TrustedDevice>) {
@@ -4694,6 +4714,61 @@ pub(crate) mod tests {
         );
         Config::remove_trusted_devices(&vec![Bytes::from(vec![1u8; 32])]);
         assert_eq!(Config::trusted_device_key_match("b", &[1u8; 32]), None, "removed by key");
+        Config::clear_trusted_devices();
+    }
+
+    // The person keeps their own trusted devices when the service's config
+    // comes back (set_from_user_server), while the service takes the person's
+    // list the other way (set_from_other_process). #1298.
+    #[test]
+    fn the_person_keeps_their_trusted_devices_when_the_service_config_comes_back() {
+        let _lock = config_state_test_lock();
+        let now = crate::get_time();
+        let dev = |k: u8, id: &str| TrustedDevice {
+            key: Bytes::from(vec![k; 32]),
+            time: now,
+            id: id.into(),
+            name: "x".into(),
+            platform: "linux".into(),
+        };
+        let listing = |ds: &[TrustedDevice]| serde_json::to_string(ds).unwrap();
+
+        // The person trusts A; the service sends its config carrying a
+        // different list. The person keeps A and never takes the service's.
+        Config::clear_trusted_devices();
+        Config::add_trusted_device(dev(1, "a"));
+        let mut from_service = Config2::get();
+        from_service.trusted_devices = listing(&[dev(2, "b")]);
+        Config2::set_from_user_server(from_service);
+        assert!(Config::trusted_device_key_match("a", &[1u8; 32]).is_some(), "the person keeps their own");
+        assert!(Config::trusted_device_key_match("b", &[2u8; 32]).is_none(), "the service's list is not taken");
+
+        // A second person's window keeps only their own list, never the first
+        // person's that the service mirrors.
+        Config::clear_trusted_devices();
+        Config::add_trusted_device(dev(3, "p2"));
+        let mut mirror_of_p1 = Config2::get();
+        mirror_of_p1.trusted_devices = listing(&[dev(4, "p1")]);
+        Config2::set_from_user_server(mirror_of_p1);
+        assert!(Config::trusted_device_key_match("p2", &[3u8; 32]).is_some());
+        assert!(Config::trusted_device_key_match("p1", &[4u8; 32]).is_none(), "a second person never gets the first's trusts");
+
+        // The other direction: the service takes the person's list, an empty
+        // one too. "Remove all" on the person clears the service's mirror
+        // (an empty list is applied, not read as "nothing sent").
+        Config::clear_trusted_devices();
+        let empty_from_person = Config2::get();
+        Config::add_trusted_device(dev(5, "c")); // the service still holds c
+        assert!(Config::trusted_device_key_match("c", &[5u8; 32]).is_some());
+        Config2::set_from_other_process(empty_from_person);
+        assert!(Config::get_trusted_devices().is_empty(), "remove-all clears the service's mirror");
+
+        // No revive: the person has nothing; the service sends its older copy
+        // back (still holding c). The removed trust must not come back.
+        let mut stale = Config2::get();
+        stale.trusted_devices = listing(&[dev(5, "c")]);
+        Config2::set_from_user_server(stale);
+        assert!(Config::get_trusted_devices().is_empty(), "a removed trust is not revived from the service");
         Config::clear_trusted_devices();
     }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
