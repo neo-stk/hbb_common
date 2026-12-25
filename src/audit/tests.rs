@@ -239,6 +239,19 @@ fn sink_at(base: &std::path::Path, dir: &std::path::Path) -> FileSink {
     FileSink::new(dir.to_owned()).with_trust_base(base.to_owned())
 }
 
+/// A sink no line fits into, as on a full disk: the file is over its limit
+/// and was rotated just now.
+fn full_sink_at(base: &std::path::Path, dir: &std::path::Path) -> FileSink {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut sink = sink_at(base, dir).with_limits(1, 1, std::time::Duration::from_secs(3600));
+    sink.locked(|w| w.folder().write_state("device-audit.rotated", now.to_string().as_bytes()))
+        .unwrap();
+    sink
+}
+
 fn record(event: &DeviceEvent) -> Record {
     Record {
         time_ms: TIME,
@@ -841,6 +854,15 @@ fn types_in(dir: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+/// The counts of lost events the file reports.
+fn lost_in(dir: &std::path::Path) -> Vec<u64> {
+    std::fs::read_to_string(dir.join(file::FILE_NAME))
+        .unwrap()
+        .lines()
+        .filter_map(|l| leaves(l).get("neodesk.event.lost").and_then(|n| n.as_u64()))
+        .collect()
+}
+
 fn switch_line(dir: &std::path::Path, n: usize) -> String {
     let text = std::fs::read_to_string(dir.join(file::FILE_NAME)).unwrap();
     let l = leaves(text.lines().nth(n).unwrap());
@@ -890,9 +912,9 @@ fn the_writer_keeps_the_lost_count_in_the_folder() {
     w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
     w.save_lost(7);
     let mut next = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
-    assert_eq!(next.load_lost(), 7);
-    next.save_lost(0);
-    assert_eq!(next.load_lost(), 0);
+    assert!(next.report_kept());
+    assert_eq!(lost_in(&dir), [7]);
+    assert!(!dir.join(LOST_NAME).exists());
     // A line that can't be written is counted, the others go in
     let mut bad = samples_of("session_ended")[0].clone();
     if let DeviceEvent::SessionEnded { duration_s, .. } = &mut bad {
@@ -933,8 +955,53 @@ fn the_lost_count_is_the_sum_over_the_writers() {
     b.save_lost(2);
     a.save_lost(0);
     let mut next = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
-    assert_eq!(next.load_lost(), 2, "b's part stays when a reports its own");
-    assert_eq!(next.load_lost(), 0, "taken once");
+    assert!(next.report_kept());
+    assert_eq!(lost_in(&dir), [2], "b's part stays when a reports its own");
+    let mut last = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    assert!(last.report_kept());
+    assert_eq!(lost_in(&dir), [2], "reported once");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_kept_count_stays_in_the_folder_until_its_line_is_written() {
+    let wait = std::time::Duration::from_secs(30);
+    let (base, dir) = test_sink("lost-kept");
+    let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+    w.save_lost(7);
+    // A process that can't write a line and loses nothing of its own
+    let p = Pipeline::start(FileDeliver::new(full_sink_at(&base, &dir), || ctx(false), || true), 10);
+    assert!(p.flush(wait));
+    drop(p);
+    assert!(lost_in(&dir).is_empty());
+    let p = Pipeline::start(FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true), 10);
+    assert!(p.submit(record(&DeviceEvent::ServiceStopped)));
+    assert!(p.flush(wait));
+    assert_eq!(lost_in(&dir), [7]);
+    assert_eq!(types_in(&dir).last().unwrap(), "client.service.stopped", "the count goes first");
+    assert!(!dir.join(LOST_NAME).exists());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn processes_that_start_on_the_same_kept_count_report_it_once() {
+    let (base, dir) = test_sink("lost-once");
+    let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+    w.save_lost(7);
+    let mut a = FileDeliver::new(full_sink_at(&base, &dir), || ctx(false), || true);
+    let mut b = FileDeliver::new(full_sink_at(&base, &dir), || ctx(false), || true);
+    assert!(!a.report_kept());
+    assert!(!b.report_kept());
+    // b loses events of its own meanwhile
+    assert!(b.save_lost(500));
+    a.sink = sink_at(&base, &dir);
+    b.sink = sink_at(&base, &dir);
+    assert!(a.report_kept());
+    assert!(b.report_kept());
+    assert_eq!(lost_in(&dir), [7]);
+    assert_eq!(std::fs::read(dir.join(LOST_NAME)).unwrap(), b"500", "b's part stays");
     std::fs::remove_dir_all(&base).unwrap();
 }
 

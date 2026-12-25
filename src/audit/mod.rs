@@ -59,6 +59,9 @@ where
     switch: S,
     /// The part of the folder's lost count this process put there.
     mine: u64,
+    /// How much of the folder's lost count is from before this process and
+    /// still to be reported; None until the folder was looked at.
+    earlier: Option<u64>,
 }
 
 impl<C, S> FileDeliver<C, S>
@@ -72,6 +75,7 @@ where
             context,
             switch,
             mine: 0,
+            earlier: None,
         }
     }
 }
@@ -95,6 +99,7 @@ where
         }
         let ctx = (self.context)();
         let switch = &self.switch;
+        let (mine, earlier) = (&mut self.mine, &mut self.earlier);
         self.sink.locked(|w| {
             // Read under the lock, and the transition is committed with its
             // line before the lock goes: two writers can't interleave
@@ -115,6 +120,26 @@ where
                     lines.push(l);
                     from.push(None);
                 }
+            }
+            // What a previous process kept goes before anything of this one,
+            // and leaves the folder only once its line is written. Another
+            // process may have reported it meanwhile
+            let mut kept = None;
+            match read_count(w.folder()) {
+                Ok(total) => {
+                    let others = total.saturating_sub(*mine);
+                    let count = earlier.map_or(others, |n| n.min(others));
+                    *earlier = Some(count);
+                    if count > 0 {
+                        let gap = Record::now(DeviceEvent::Dropped { count });
+                        if let Ok(l) = line(&gap, &ctx, &event::new_event_id()) {
+                            kept = Some((lines.len(), count, total));
+                            lines.push(l);
+                            from.push(None);
+                        }
+                    }
+                }
+                Err(err) => log::warn!("device audit: the lost count can't be read: {}", err),
             }
             for (n, r) in records.iter().enumerate() {
                 // The switch's own records only nudge the writer: the
@@ -144,6 +169,15 @@ where
                 }
             }
             let done = w.append(&lines)?;
+            if let Some((at, count, total)) = kept {
+                if at < done.written {
+                    *earlier = Some(0);
+                    if write_count(w.folder(), total - count).is_err() {
+                        // Still in the folder: this process's to take out
+                        *mine += count;
+                    }
+                }
+            }
             // The marker follows what was written
             if wanted != recorded && done.written == lines.len() {
                 w.folder().write_state(SWITCH_NAME, if wanted { b"on" } else { b"off" })?;
@@ -161,50 +195,57 @@ where
     /// Keeps this process's unreported count in the folder's lost count,
     /// read, changed and written under the lock: the folder's count is the
     /// sum over the writers, and this process changes only its own part.
-    fn save_lost(&mut self, pending: u64) {
-        if !matches!(self.sink.folder(false), Ok(Some(_))) {
-            return;
+    fn save_lost(&mut self, pending: u64) -> bool {
+        match self.sink.folder(false) {
+            Ok(Some(_)) => {}
+            Ok(None) => return pending == 0,
+            Err(_) => return false,
         }
         let mine = self.mine;
         let saved = self.sink.locked(|w| {
             let folder = w.folder();
-            let total = read_count(folder).saturating_sub(mine).saturating_add(pending);
-            if total == 0 {
-                folder.remove_state(LOST_NAME)?;
-            } else {
-                folder.write_state(LOST_NAME, total.to_string().as_bytes())?;
-            }
-            Ok(())
+            let total = read_count(folder)?.saturating_sub(mine).saturating_add(pending);
+            write_count(folder, total)
         });
         if saved.is_ok() {
             self.mine = pending;
         }
+        saved.is_ok()
     }
 
-    /// Takes the folder's lost count, under the lock, once at the start.
-    fn load_lost(&mut self) -> u64 {
-        if !matches!(self.sink.folder(false), Ok(Some(_))) {
-            return 0;
+    /// Reports the count that was in the folder when this process first
+    /// looked; [`FileDeliver::deliver`] does it with its first lines.
+    fn report_kept(&mut self) -> bool {
+        if self.earlier.is_none() {
+            self.earlier = match self.sink.folder(false) {
+                Ok(Some(folder)) => read_count(folder).ok(),
+                // No folder is made for it
+                Ok(None) => Some(0),
+                Err(_) => None,
+            };
         }
-        self.sink
-            .locked(|w| {
-                let folder = w.folder();
-                let n = read_count(folder);
-                folder.remove_state(LOST_NAME)?;
-                Ok(n)
-            })
-            .unwrap_or(0)
+        match self.earlier {
+            Some(0) => true,
+            Some(_) => self.deliver(&[]).is_ok() && self.earlier == Some(0),
+            None => false,
+        }
     }
 }
 
-fn read_count(folder: &Folder) -> u64 {
-    folder
-        .read_state(LOST_NAME)
-        .ok()
-        .flatten()
+fn read_count(folder: &Folder) -> std::io::Result<u64> {
+    Ok(folder
+        .read_state(LOST_NAME)?
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(0))
+}
+
+fn write_count(folder: &Folder, count: u64) -> std::io::Result<()> {
+    if count == 0 {
+        folder.remove_state(LOST_NAME)
+    } else {
+        folder.write_state(LOST_NAME, count.to_string().as_bytes())
+    }
 }
 
 #[cfg(test)]
