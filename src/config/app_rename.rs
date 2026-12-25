@@ -214,7 +214,8 @@ pub(super) fn copy_tree(from: &Path, to: &Path, copy: &CopyFile) -> io::Result<(
 }
 
 /// A folder only one process at a time can make: the lock of a carry-over.
-/// A lock older than [`Lock::STALE`] is one a crash left behind.
+/// A lock older than [`Lock::STALE`] is one a crash left behind, and so is
+/// one from that far ahead: the clock was set back since.
 struct Lock(PathBuf);
 
 impl Lock {
@@ -230,7 +231,7 @@ impl Lock {
                     let stale = fs::metadata(path)
                         .and_then(|meta| meta.modified())
                         .ok()
-                        .and_then(|time| time.elapsed().ok())
+                        .map(|time| time.elapsed().unwrap_or_else(|ahead| ahead.duration()))
                         .map_or(false, |age| age > Self::STALE);
                     if stale {
                         fs::remove_dir(path).ok();
@@ -515,18 +516,20 @@ mod tests {
 
     #[test]
     fn a_lock_a_crash_left_behind_does_not_block() {
-        let base = temp_base("stale-lock");
-        let old = old_config(&base);
-        let new = base.join(NEW).join("config");
-        let lock = base.join(NEW).join(".config.carry.lock");
-        fs::create_dir_all(&lock).unwrap();
-        let old_time = filetime::FileTime::from_system_time(
-            std::time::SystemTime::now() - Duration::from_secs(600),
-        );
-        filetime::set_file_mtime(&lock, old_time).unwrap();
-        assert!(carry_over(&old, &new, OLD, NEW).unwrap());
-        assert!(!lock.exists());
-        fs::remove_dir_all(&base).ok();
+        let now = std::time::SystemTime::now();
+        let age = Duration::from_secs(600);
+        // The second one is from before the clock was set back
+        for made in [now - age, now + age] {
+            let base = temp_base("stale-lock");
+            let old = old_config(&base);
+            let new = base.join(NEW).join("config");
+            let lock = base.join(NEW).join(".config.carry.lock");
+            fs::create_dir_all(&lock).unwrap();
+            filetime::set_file_mtime(&lock, filetime::FileTime::from_system_time(made)).unwrap();
+            assert!(carry_over(&old, &new, OLD, NEW).unwrap());
+            assert!(!lock.exists());
+            fs::remove_dir_all(&base).ok();
+        }
     }
 
     #[test]
