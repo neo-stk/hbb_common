@@ -37,16 +37,22 @@ impl Delivered {
 /// Where the records go: the file (privileged process) or the privileged
 /// process over IPC.
 pub trait Deliver: Send + 'static {
-    /// Delivers records in their order. An error loses all.
+    /// Delivers records in their order, after a kept count that is still to
+    /// be reported. An error loses all.
     fn deliver(&mut self, records: &[Record]) -> std::io::Result<Delivered>;
 
     /// Keeps the count of lost records not yet reported, so a restart
-    /// doesn't lose it. Called when it changes.
-    fn save_lost(&mut self, _pending: u64) {}
+    /// doesn't lose it. Called when it changes, and again while it answers
+    /// false: not kept.
+    fn save_lost(&mut self, _pending: u64) -> bool {
+        true
+    }
 
-    /// The count a previous process kept, taken once at the start.
-    fn load_lost(&mut self) -> u64 {
-        0
+    /// Reports the count a previous process kept, which stays kept until
+    /// its line is written. Called at the start, and again while it answers
+    /// false: still to be reported.
+    fn report_kept(&mut self) -> bool {
+        true
     }
 }
 
@@ -171,17 +177,10 @@ fn arrange(
 
 fn run<D: Deliver>(rx: Receiver<Message>, mut deliver: D, counts: Arc<Counts>, retry_every: Duration) {
     let mut queued: Vec<(Record, u64)> = Vec::with_capacity(BATCH);
-    // Lost before this process started, as a previous one kept it
-    let earlier = deliver.load_lost();
-    if earlier > 0 {
-        counts.lost.fetch_add(earlier, Ordering::SeqCst);
-        // Reported before anything of this process, where the gap is
-        let gap = Record::now(DeviceEvent::Dropped { count: earlier });
-        if deliver.deliver(&[gap]).map_or(false, |d| d.handled == 1) {
-            counts.reported.fetch_add(earlier, Ordering::SeqCst);
-        }
-    }
-    let mut saved = earlier;
+    // Lost before this process started: reported before anything of this
+    // process, where the gap is
+    let mut kept_reported = deliver.report_kept();
+    let mut saved = 0;
     loop {
         let first = match rx.recv_timeout(retry_every) {
             Ok(m) => Some(m),
@@ -231,10 +230,11 @@ fn run<D: Deliver>(rx: Receiver<Message>, mut deliver: D, counts: Arc<Counts>, r
                     }
                 }
             }
+        } else if !kept_reported {
+            kept_reported = deliver.report_kept();
         }
         let pending = counts.lost.load(Ordering::SeqCst) - counts.reported.load(Ordering::SeqCst);
-        if pending != saved {
-            deliver.save_lost(pending);
+        if pending != saved && deliver.save_lost(pending) {
             saved = pending;
         }
         for done in flushes {
@@ -256,6 +256,7 @@ mod tests {
         failing: Arc<std::sync::atomic::AtomicBool>,
         gate: Arc<Mutex<()>>,
         kept: Arc<Mutex<u64>>,
+        refusing_to_keep: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Deliver for Probe {
@@ -268,12 +269,23 @@ mod tests {
             Ok(Delivered::all(records.len()))
         }
 
-        fn save_lost(&mut self, pending: u64) {
+        fn save_lost(&mut self, pending: u64) -> bool {
+            if self.refusing_to_keep.load(Ordering::SeqCst) {
+                return false;
+            }
             *self.kept.lock().unwrap() = pending;
+            true
         }
 
-        fn load_lost(&mut self) -> u64 {
-            *self.kept.lock().unwrap()
+        fn report_kept(&mut self) -> bool {
+            let count = *self.kept.lock().unwrap();
+            if count > 0 {
+                if self.deliver(&[Record::now(DeviceEvent::Dropped { count })]).is_err() {
+                    return false;
+                }
+                *self.kept.lock().unwrap() = 0;
+            }
+            true
         }
     }
 
@@ -304,6 +316,22 @@ mod tests {
         let got = probe.got.lock().unwrap().clone();
         assert_eq!(got[0].event, DeviceEvent::Dropped { count: 3 });
         assert_eq!(*probe.kept.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_count_that_couldnt_be_kept_is_kept_later() {
+        let probe = Probe::default();
+        probe.failing.store(true, Ordering::SeqCst);
+        probe.refusing_to_keep.store(true, Ordering::SeqCst);
+        let p = Pipeline::start_with(probe.clone(), 10, Duration::from_secs(60));
+        assert!(p.submit(rec(1)));
+        assert!(p.flush(Duration::from_secs(5)));
+        assert_eq!(*probe.kept.lock().unwrap(), 0);
+        // The same count, no further loss
+        probe.refusing_to_keep.store(false, Ordering::SeqCst);
+        assert!(p.flush(Duration::from_secs(5)));
+        assert_eq!(p.dropped(), 1);
+        assert_eq!(*probe.kept.lock().unwrap(), 1);
     }
 
     #[test]

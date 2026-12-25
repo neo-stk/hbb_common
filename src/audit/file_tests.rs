@@ -6,6 +6,10 @@ thread_local! {
     /// Makes this thread's rotations fail, as a reader that holds the file
     /// without delete sharing would on Windows.
     pub static FAIL_ROTATION: Cell<bool> = Cell::new(false);
+    /// Makes this thread's new state files fail.
+    pub static FAIL_NEW_STATE: Cell<bool> = Cell::new(false);
+    /// Makes this thread's writes in the place of an old state file fail.
+    pub static FAIL_OLD_STATE: Cell<bool> = Cell::new(false);
 }
 
 /// A base folder for a test, trusted like the root (ours, 0755), and the
@@ -122,6 +126,26 @@ fn the_rotation_interval_counts_from_the_last_rotation_not_from_the_old_file() {
     for n in 11..30 {
         sink.append(&[line(n, 100)]).unwrap();
     }
+    assert!(!rotated(&path, 2).exists(), "a second rotation within the hour");
+    fs::remove_dir_all(&b).unwrap();
+}
+
+#[test]
+fn a_rotation_time_from_a_clock_that_was_ahead_doesnt_hold_the_next_one() {
+    let (b, dir) = base("rotate-ahead");
+    let mut sink = sink(&b, &dir).with_limits(1000, 2000, Duration::from_secs(3600));
+    let path = sink.path();
+    for n in 0..10 {
+        sink.append(&[line(n, 100)]).unwrap();
+    }
+    let ahead = now_secs() + 365 * 24 * 3600;
+    sink.locked(|w| w.folder().write_state(ROTATED_NAME, ahead.to_string().as_bytes()))
+        .unwrap();
+    for n in 10..21 {
+        assert_eq!(sink.append(&[line(n, 100)]).unwrap().written, 1, "line {} lost", n);
+    }
+    assert_eq!(lines_of(&rotated(&path, 1)).len(), 10);
+    // The time of that rotation counts again
     assert!(!rotated(&path, 2).exists(), "a second rotation within the hour");
     fs::remove_dir_all(&b).unwrap();
 }

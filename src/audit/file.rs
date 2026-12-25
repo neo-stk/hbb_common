@@ -248,6 +248,10 @@ impl Folder {
     }
 
     pub fn write_state_mode(&self, name: &str, bytes: &[u8], mode: StateMode) -> io::Result<()> {
+        #[cfg(test)]
+        if tests::FAIL_NEW_STATE.with(|f| f.get()) {
+            return Err(other("a new state file refused for the test"));
+        }
         let tmp = format!("{}.tmp-{}", name, uuid::Uuid::new_v4().simple());
         let mut f = self.inner.create_new(&tmp, mode)?;
         let written = f.write_all(bytes).and_then(|_| f.sync_data());
@@ -259,6 +263,26 @@ impl Folder {
         self.inner.rename(&tmp, name)?;
         self.inner.sync();
         Ok(())
+    }
+
+    /// Replaces a state file of a fixed size: as [`Folder::write_state`]
+    /// does, or, where no new file can be made, in the place of the old one.
+    pub fn write_state_fixed(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let err = match self.write_state(name, bytes) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        if !self.exists(name) {
+            return Err(err);
+        }
+        #[cfg(test)]
+        if tests::FAIL_OLD_STATE.with(|f| f.get()) {
+            return Err(other("an old state file refused for the test"));
+        }
+        let mut f = self.open_file(name, false)?;
+        f.write_all(bytes)?;
+        f.set_len(bytes.len() as u64)?;
+        f.sync_data()
     }
 
     /// Removes a state file; nothing when there is none.
@@ -501,7 +525,8 @@ impl Locked<'_> {
 
     /// Whether a rotation is allowed now: not while a failed one waits for
     /// its retry, and not within the minimum age of the last successful
-    /// one (kept in the folder, so every writer sees it).
+    /// one (kept in the folder, so every writer sees it). A time later
+    /// than now is from a clock that was ahead and says nothing about it.
     fn may_rotate(&self, folder: &Folder) -> bool {
         if let Some(at) = self.sink.rotate_retry_at {
             if Instant::now() < at {
@@ -515,7 +540,9 @@ impl Locked<'_> {
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
         match last {
-            Some(t) => now_secs().saturating_sub(t) >= self.sink.min_rotate_age.as_secs(),
+            Some(t) => now_secs()
+                .checked_sub(t)
+                .map_or(true, |age| age >= self.sink.min_rotate_age.as_secs()),
             None => true,
         }
     }
@@ -1293,4 +1320,4 @@ pub(crate) fn tests_dir(name: &str) -> PathBuf {
 
 #[cfg(test)]
 #[path = "file_tests.rs"]
-mod tests;
+pub(super) mod tests;
