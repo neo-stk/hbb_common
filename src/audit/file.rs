@@ -501,7 +501,8 @@ impl Locked<'_> {
 
     /// Whether a rotation is allowed now: not while a failed one waits for
     /// its retry, and not within the minimum age of the last successful
-    /// one (kept in the folder, so every writer sees it).
+    /// one (kept in the folder, so every writer sees it). A time later
+    /// than now is from a clock that was ahead and says nothing about it.
     fn may_rotate(&self, folder: &Folder) -> bool {
         if let Some(at) = self.sink.rotate_retry_at {
             if Instant::now() < at {
@@ -515,7 +516,9 @@ impl Locked<'_> {
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
         match last {
-            Some(t) => now_secs().saturating_sub(t) >= self.sink.min_rotate_age.as_secs(),
+            Some(t) => now_secs()
+                .checked_sub(t)
+                .map_or(true, |age| age >= self.sink.min_rotate_age.as_secs()),
             None => true,
         }
     }

@@ -127,6 +127,26 @@ fn the_rotation_interval_counts_from_the_last_rotation_not_from_the_old_file() {
 }
 
 #[test]
+fn a_rotation_time_from_a_clock_that_was_ahead_doesnt_hold_the_next_one() {
+    let (b, dir) = base("rotate-ahead");
+    let mut sink = sink(&b, &dir).with_limits(1000, 2000, Duration::from_secs(3600));
+    let path = sink.path();
+    for n in 0..10 {
+        sink.append(&[line(n, 100)]).unwrap();
+    }
+    let ahead = now_secs() + 365 * 24 * 3600;
+    sink.locked(|w| w.folder().write_state(ROTATED_NAME, ahead.to_string().as_bytes()))
+        .unwrap();
+    for n in 10..21 {
+        assert_eq!(sink.append(&[line(n, 100)]).unwrap().written, 1, "line {} lost", n);
+    }
+    assert_eq!(lines_of(&rotated(&path, 1)).len(), 10);
+    // The time of that rotation counts again
+    assert!(!rotated(&path, 2).exists(), "a second rotation within the hour");
+    fs::remove_dir_all(&b).unwrap();
+}
+
+#[test]
 fn half_a_line_from_a_crash_is_ended_before_the_next_line() {
     let (b, dir) = base("crash");
     let mut first = sink(&b, &dir);
