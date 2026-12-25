@@ -275,6 +275,10 @@ impl Folder {
         if !self.exists(name) {
             return Err(err);
         }
+        #[cfg(test)]
+        if tests::FAIL_OLD_STATE.with(|f| f.get()) {
+            return Err(other("an old state file refused for the test"));
+        }
         let mut f = self.open_file(name, false)?;
         f.write_all(bytes)?;
         f.set_len(bytes.len() as u64)?;

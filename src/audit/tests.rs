@@ -1007,24 +1007,48 @@ fn a_count_is_kept_where_no_new_file_can_be_made() {
 }
 
 #[test]
-fn processes_that_start_on_the_same_kept_count_report_it_once() {
-    let (base, dir) = test_sink("lost-once");
+fn a_reported_count_is_taken_out_later_when_it_couldnt_be_at_once() {
+    use file::tests::{FAIL_NEW_STATE, FAIL_OLD_STATE};
+    let fail = |on: bool| {
+        FAIL_NEW_STATE.with(|f| f.set(on));
+        FAIL_OLD_STATE.with(|f| f.set(on));
+    };
+    let (base, dir) = test_sink("lost-owed");
     let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
     w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
     w.save_lost(7);
-    let mut a = FileDeliver::new(full_sink_at(&base, &dir), || ctx(false), || true);
-    let mut b = FileDeliver::new(full_sink_at(&base, &dir), || ctx(false), || true);
-    assert!(!a.report_kept());
-    assert!(!b.report_kept());
-    // b loses events of its own meanwhile
-    assert!(b.save_lost(500));
-    a.sink = sink_at(&base, &dir);
-    b.sink = sink_at(&base, &dir);
-    assert!(a.report_kept());
-    assert!(b.report_kept());
-    assert_eq!(lost_in(&dir), [7]);
-    assert_eq!(kept_in(&dir), 500, "b's part stays");
+    let mut next = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    fail(true);
+    assert!(!next.report_kept());
+    fail(false);
+    assert_eq!((lost_in(&dir), kept_in(&dir)), (vec![7], 7));
+    assert!(next.report_kept());
+    assert_eq!((lost_in(&dir), kept_in(&dir)), (vec![7], 0));
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn processes_that_start_on_the_same_kept_count_report_it_once() {
+    for b_first in [false, true].iter() {
+        let (base, dir) = test_sink("lost-once");
+        let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+        w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+        w.save_lost(7);
+        let start = || FileDeliver::new(full_sink_at(&base, &dir), || ctx(false), || true);
+        let (mut a, mut b) = (start(), start());
+        assert!(!a.report_kept());
+        assert!(!b.report_kept());
+        // b loses events of its own meanwhile
+        assert!(b.save_lost(500));
+        a.sink = sink_at(&base, &dir);
+        b.sink = sink_at(&base, &dir);
+        let (first, second) = if *b_first { (&mut b, &mut a) } else { (&mut a, &mut b) };
+        assert!(first.report_kept());
+        assert!(second.report_kept());
+        assert_eq!(lost_in(&dir), [7], "b first: {}", b_first);
+        assert_eq!(kept_in(&dir), 500, "b's part stays");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }
 
 #[test]

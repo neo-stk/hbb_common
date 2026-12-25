@@ -8,6 +8,8 @@ thread_local! {
     pub static FAIL_ROTATION: Cell<bool> = Cell::new(false);
     /// Makes this thread's new state files fail.
     pub static FAIL_NEW_STATE: Cell<bool> = Cell::new(false);
+    /// Makes this thread's writes in the place of an old state file fail.
+    pub static FAIL_OLD_STATE: Cell<bool> = Cell::new(false);
 }
 
 /// A base folder for a test, trusted like the root (ours, 0755), and the
