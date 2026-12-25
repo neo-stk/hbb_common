@@ -248,6 +248,10 @@ impl Folder {
     }
 
     pub fn write_state_mode(&self, name: &str, bytes: &[u8], mode: StateMode) -> io::Result<()> {
+        #[cfg(test)]
+        if tests::FAIL_NEW_STATE.with(|f| f.get()) {
+            return Err(other("a new state file refused for the test"));
+        }
         let tmp = format!("{}.tmp-{}", name, uuid::Uuid::new_v4().simple());
         let mut f = self.inner.create_new(&tmp, mode)?;
         let written = f.write_all(bytes).and_then(|_| f.sync_data());
@@ -259,6 +263,22 @@ impl Folder {
         self.inner.rename(&tmp, name)?;
         self.inner.sync();
         Ok(())
+    }
+
+    /// Replaces a state file of a fixed size: as [`Folder::write_state`]
+    /// does, or, where no new file can be made, in the place of the old one.
+    pub fn write_state_fixed(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let err = match self.write_state(name, bytes) {
+            Ok(()) => return Ok(()),
+            Err(err) => err,
+        };
+        if !self.exists(name) {
+            return Err(err);
+        }
+        let mut f = self.open_file(name, false)?;
+        f.write_all(bytes)?;
+        f.set_len(bytes.len() as u64)?;
+        f.sync_data()
     }
 
     /// Removes a state file; nothing when there is none.
@@ -1296,4 +1316,4 @@ pub(crate) fn tests_dir(name: &str) -> PathBuf {
 
 #[cfg(test)]
 #[path = "file_tests.rs"]
-mod tests;
+pub(super) mod tests;

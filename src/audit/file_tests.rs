@@ -6,6 +6,8 @@ thread_local! {
     /// Makes this thread's rotations fail, as a reader that holds the file
     /// without delete sharing would on Windows.
     pub static FAIL_ROTATION: Cell<bool> = Cell::new(false);
+    /// Makes this thread's new state files fail.
+    pub static FAIL_NEW_STATE: Cell<bool> = Cell::new(false);
 }
 
 /// A base folder for a test, trusted like the root (ours, 0755), and the

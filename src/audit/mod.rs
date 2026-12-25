@@ -43,7 +43,9 @@ pub const DESCRIPTION: &str = include_str!("device-events.json");
 
 /// The marker of the switch as the file last recorded it: "on" or "off".
 const SWITCH_NAME: &str = "device-audit.switch";
-/// Lost records not yet reported, kept for the next process.
+/// Lost records not yet reported, kept for the next process. The file is
+/// there from the first line on and keeps its size, so that a count can be
+/// kept where no new file can be made.
 const LOST_NAME: &str = "device-audit.lost";
 
 /// Writes records to the audit file, each with the envelope `context`
@@ -110,6 +112,9 @@ where
                 .map_or(false, |b| b.as_slice() == b"on");
             if !wanted && !recorded {
                 return Ok(Delivered::all(records.len()));
+            }
+            if let Ok(None) = w.folder().read_state(LOST_NAME) {
+                let _ = write_count(w.folder(), 0);
             }
             let mut lines = Vec::with_capacity(records.len() + 2);
             // Which record each line is, to count what got written
@@ -241,11 +246,8 @@ fn read_count(folder: &Folder) -> std::io::Result<u64> {
 }
 
 fn write_count(folder: &Folder, count: u64) -> std::io::Result<()> {
-    if count == 0 {
-        folder.remove_state(LOST_NAME)
-    } else {
-        folder.write_state(LOST_NAME, count.to_string().as_bytes())
-    }
+    // As wide as the largest number
+    folder.write_state_fixed(LOST_NAME, format!("{:020}", count).as_bytes())
 }
 
 #[cfg(test)]

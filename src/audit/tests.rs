@@ -863,6 +863,11 @@ fn lost_in(dir: &std::path::Path) -> Vec<u64> {
         .collect()
 }
 
+/// The count kept in the folder, as every version reads it.
+fn kept_in(dir: &std::path::Path) -> u64 {
+    std::fs::read_to_string(dir.join(LOST_NAME)).unwrap().trim().parse().unwrap()
+}
+
 fn switch_line(dir: &std::path::Path, n: usize) -> String {
     let text = std::fs::read_to_string(dir.join(file::FILE_NAME)).unwrap();
     let l = leaves(text.lines().nth(n).unwrap());
@@ -914,7 +919,7 @@ fn the_writer_keeps_the_lost_count_in_the_folder() {
     let mut next = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
     assert!(next.report_kept());
     assert_eq!(lost_in(&dir), [7]);
-    assert!(!dir.join(LOST_NAME).exists());
+    assert_eq!(kept_in(&dir), 0);
     // A line that can't be written is counted, the others go in
     let mut bad = samples_of("session_ended")[0].clone();
     if let DeviceEvent::SessionEnded { duration_s, .. } = &mut bad {
@@ -980,7 +985,24 @@ fn a_kept_count_stays_in_the_folder_until_its_line_is_written() {
     assert!(p.flush(wait));
     assert_eq!(lost_in(&dir), [7]);
     assert_eq!(types_in(&dir).last().unwrap(), "client.service.stopped", "the count goes first");
-    assert!(!dir.join(LOST_NAME).exists());
+    assert_eq!(kept_in(&dir), 0);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_count_is_kept_where_no_new_file_can_be_made() {
+    use file::tests::FAIL_NEW_STATE;
+    let (base, dir) = test_sink("lost-in-place");
+    let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    w.deliver(&[record(&DeviceEvent::ServiceStarted)]).unwrap();
+    FAIL_NEW_STATE.with(|f| f.set(true));
+    assert!(w.save_lost(1200));
+    assert_eq!(kept_in(&dir), 1200);
+    assert!(w.save_lost(75));
+    FAIL_NEW_STATE.with(|f| f.set(false));
+    let mut next = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    assert!(next.report_kept());
+    assert_eq!(lost_in(&dir), [75]);
     std::fs::remove_dir_all(&base).unwrap();
 }
 
@@ -1001,7 +1023,7 @@ fn processes_that_start_on_the_same_kept_count_report_it_once() {
     assert!(a.report_kept());
     assert!(b.report_kept());
     assert_eq!(lost_in(&dir), [7]);
-    assert_eq!(std::fs::read(dir.join(LOST_NAME)).unwrap(), b"500", "b's part stays");
+    assert_eq!(kept_in(&dir), 500, "b's part stays");
     std::fs::remove_dir_all(&base).unwrap();
 }
 
