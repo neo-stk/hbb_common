@@ -587,22 +587,10 @@ impl Block {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.0.iter().all(|(_, v)| match v {
-            Value::Block(b) => b.is_empty(),
-            _ => false,
-        })
-    }
-
     fn write(&self, out: &mut String) {
         out.push('{');
         let mut first = true;
         for (k, v) in &self.0 {
-            if let Value::Block(b) = v {
-                if b.is_empty() {
-                    continue;
-                }
-            }
             if !first {
                 out.push(',');
             }
