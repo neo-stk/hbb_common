@@ -44,7 +44,6 @@ pub use chrono;
 pub use directories_next;
 pub use libc;
 pub mod keyboard;
-pub use aws_lc_rs;
 pub use base64;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use dlopen;

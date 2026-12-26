@@ -246,7 +246,6 @@ pub const UPSTREAM_REPO_URL: &str = "https://github.com/rustdesk/rustdesk";
 /// Source code for this NeoDesk client build (AGPL corresponding source).
 pub const FORK_REPO_URL: &str = "https://github.com/neodeskapp/neodesk-client";
 pub const LICENSE_SPDX: &str = "AGPL-3.0-only";
-pub const LICENSE_NAME: &str = "GNU Affero General Public License v3.0";
 
 lazy_static::lazy_static! {
     pub static ref HELPER_URL: HashMap<&'static str, &'static str> = HashMap::from([
@@ -1723,13 +1722,6 @@ impl Config {
     /// before the logger ran (L487).
     #[cfg(windows)]
     pub fn flush_service_dir_notes() {
-        service_dir::flush_notes();
-    }
-
-    /// Writes the log lines of the config moves (the Windows service's, the
-    /// carry-over of a renamed app's config) that came before the logger
-    /// ran.
-    pub fn flush_config_notes() {
         service_dir::flush_notes();
     }
 

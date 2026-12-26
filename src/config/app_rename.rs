@@ -39,14 +39,6 @@ pub fn old_app_name(app_name: &str) -> Option<&'static str> {
         .map(|(_, old)| *old)
 }
 
-/// The app's name after the rename for an old name, None for any other.
-pub fn new_app_name(old_name: &str) -> Option<&'static str> {
-    RENAMED_APPS
-        .iter()
-        .find(|(_, old)| *old == old_name)
-        .map(|(new, _)| *new)
-}
-
 /// Whether `dir` holds the config of the app `name`: its `<name>.toml`.
 pub fn has_config(dir: &Path, name: &str) -> bool {
     dir.join(format!("{name}.toml")).is_file()
@@ -387,10 +379,6 @@ mod tests {
         assert_eq!(
             old_app_name("NeoDesk Companion"),
             Some("NeoDesk Support Agent")
-        );
-        assert_eq!(
-            new_app_name("NeoDesk Support Agent"),
-            Some("NeoDesk Companion")
         );
         assert_eq!(old_app_name("NeoDesk Client"), None);
         assert_eq!(old_app_name("NeoDesk Quick Support"), None);
