@@ -4171,12 +4171,7 @@ pub fn is_permanent_incoming_only() -> bool {
 
 #[inline]
 pub fn is_remote_connection_mode_controlled() -> bool {
-    !is_permanent_incoming_only()
-        && HARD_SETTINGS
-            .read()
-            .unwrap()
-            .get("remote-connection-mode")
-            .map_or(false, |x| x == "Y")
+    !is_permanent_incoming_only() && is_some_hard_opton("remote-connection-mode")
 }
 
 #[inline]
