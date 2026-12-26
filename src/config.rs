@@ -4954,12 +4954,6 @@ pub(crate) mod tests {
         let _key = KeyPairCacheGuard::new();
         let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
         let _state2 = Config2StateGuard::new(Config2::default());
-        struct ClearMemoryMode;
-        impl Drop for ClearMemoryMode {
-            fn drop(&mut self) {
-                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let _mode = ClearMemoryMode;
         *TRUSTED_DEVICES.write().unwrap() = Default::default();
         let now = crate::get_time();
@@ -6120,6 +6114,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// Ends the mode that holds the service's secrets in memory after a test.
+    struct ClearMemoryMode;
+
+    impl Drop for ClearMemoryMode {
+        fn drop(&mut self) {
+            MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Puts CONFIG2 back as it was after a test.
     pub(crate) struct Config2StateGuard(Config2);
 
@@ -6282,12 +6285,6 @@ pub(crate) mod tests {
         let _key = KeyPairCacheGuard::new();
         let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
         let _state2 = Config2StateGuard::new(Config2::default());
-        struct ClearMemoryMode;
-        impl Drop for ClearMemoryMode {
-            fn drop(&mut self) {
-                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let _mode = ClearMemoryMode;
         let key = test_key_pair();
         let password = test_permanent_password("legacy-password");
@@ -6542,12 +6539,6 @@ pub(crate) mod tests {
         let _holder_guard = SecretsHolderGuard;
         let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
         let _state2 = Config2StateGuard::new(Config2::default());
-        struct ClearMemoryMode;
-        impl Drop for ClearMemoryMode {
-            fn drop(&mut self) {
-                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let _mode = ClearMemoryMode;
         let key = test_key_pair();
         let password = test_permanent_password("legacy-password");
@@ -6940,12 +6931,6 @@ pub(crate) mod tests {
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
         let _key_guard = KeyPairCacheGuard::holding(test_key_pair());
-        struct ClearMemoryMode;
-        impl Drop for ClearMemoryMode {
-            fn drop(&mut self) {
-                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let _mode = ClearMemoryMode;
         Config::store_(&Config::default(), "");
         let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
