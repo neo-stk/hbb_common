@@ -535,24 +535,13 @@ fn rotate(folder: &Folder) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 fn last_byte(file: &File, len: u64) -> io::Result<Option<u8>> {
-    use std::os::unix::fs::FileExt;
     let mut b = [0u8; 1];
-    match file.read_at(&mut b, len - 1)? {
-        1 => Ok(Some(b[0])),
-        _ => Ok(None),
-    }
-}
-
-#[cfg(windows)]
-fn last_byte(file: &File, len: u64) -> io::Result<Option<u8>> {
-    use std::os::windows::fs::FileExt;
-    let mut b = [0u8; 1];
-    match file.seek_read(&mut b, len - 1)? {
-        1 => Ok(Some(b[0])),
-        _ => Ok(None),
-    }
+    #[cfg(unix)]
+    let read = std::os::unix::fs::FileExt::read_at(file, &mut b, len - 1)?;
+    #[cfg(windows)]
+    let read = std::os::windows::fs::FileExt::seek_read(file, &mut b, len - 1)?;
+    Ok((read == 1).then_some(b[0]))
 }
 
 #[cfg(unix)]
