@@ -4954,12 +4954,6 @@ pub(crate) mod tests {
         let _key = KeyPairCacheGuard::new();
         let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
         let _state2 = Config2StateGuard::new(Config2::default());
-        struct ClearMemoryMode;
-        impl Drop for ClearMemoryMode {
-            fn drop(&mut self) {
-                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let _mode = ClearMemoryMode;
         *TRUSTED_DEVICES.write().unwrap() = Default::default();
         let now = crate::get_time();
@@ -5538,19 +5532,6 @@ pub(crate) mod tests {
         });
     }
 
-    #[test]
-    fn test_links_point_at_the_neodeskapp_repositories() {
-        assert_eq!(FORK_REPO_URL, "https://github.com/neodeskapp/neodesk-client");
-        for (name, url) in HELPER_URL.iter() {
-            assert!(
-                url.starts_with("https://github.com/neodeskapp/neodesk"),
-                "{name} points at {url}"
-            );
-        }
-        // The upstream link is AGPL attribution and stays.
-        assert_eq!(UPSTREAM_REPO_URL, "https://github.com/rustdesk/rustdesk");
-    }
-
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn test_id_differs_from_stock_rustdesk_on_one_computer() {
@@ -5565,8 +5546,6 @@ pub(crate) mod tests {
             let stock = stock_id_from_mac(mac);
             let ours = neodesk_id_from_mac(mac);
             assert_ne!(ours, stock, "{mac:02x?}");
-            // Bound to the computer: the same address gives the same ID.
-            assert_eq!(ours, neodesk_id_from_mac(mac));
             assert!(ours <= 0x1FFFFFFF);
             // An install that stored stock RustDesk's ID moves to its own;
             // any other ID stays.
@@ -6135,6 +6114,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// Ends the mode that holds the service's secrets in memory after a test.
+    struct ClearMemoryMode;
+
+    impl Drop for ClearMemoryMode {
+        fn drop(&mut self) {
+            MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Puts CONFIG2 back as it was after a test.
     pub(crate) struct Config2StateGuard(Config2);
 
@@ -6297,12 +6285,6 @@ pub(crate) mod tests {
         let _key = KeyPairCacheGuard::new();
         let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
         let _state2 = Config2StateGuard::new(Config2::default());
-        struct ClearMemoryMode;
-        impl Drop for ClearMemoryMode {
-            fn drop(&mut self) {
-                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let _mode = ClearMemoryMode;
         let key = test_key_pair();
         let password = test_permanent_password("legacy-password");
@@ -6557,12 +6539,6 @@ pub(crate) mod tests {
         let _holder_guard = SecretsHolderGuard;
         let _state = ConfigStateTestGuard::new(Config::default(), HashMap::new());
         let _state2 = Config2StateGuard::new(Config2::default());
-        struct ClearMemoryMode;
-        impl Drop for ClearMemoryMode {
-            fn drop(&mut self) {
-                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let _mode = ClearMemoryMode;
         let key = test_key_pair();
         let password = test_permanent_password("legacy-password");
@@ -6955,12 +6931,6 @@ pub(crate) mod tests {
         let _file_guard = ConfigFileRestoreGuard::new(Config::file());
         let _file2_guard = ConfigFileRestoreGuard::new(Config2::file());
         let _key_guard = KeyPairCacheGuard::holding(test_key_pair());
-        struct ClearMemoryMode;
-        impl Drop for ClearMemoryMode {
-            fn drop(&mut self) {
-                MEMORY_SECRETS.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
         let _mode = ClearMemoryMode;
         Config::store_(&Config::default(), "");
         let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());

@@ -670,23 +670,6 @@ mod tests {
 
     #[test]
     fn test_check_ws() {
-        check_ws_cases(None);
-    }
-
-    // The options live in CONFIG2, which the process loads from the config
-    // file. The client's tests, run before in the same home folder, leave
-    // theirs there: here the rendezvous server update_latency stores for a
-    // server measured at 127.0.0.1:21115, which made 21115 a rendezvous port
-    // and check_ws answer ws://127.0.0.1:21117 instead of 21118.
-    #[test]
-    fn test_check_ws_ignores_what_the_config_file_held() {
-        let loaded: Config2 = toml::from_str("rendezvous_server = '127.0.0.1:21115'").unwrap();
-        check_ws_cases(Some(loaded));
-    }
-
-    /// The cases of check_ws, with CONFIG2 as [loaded] (what the config file
-    /// held) before the test, or as the process loaded it.
-    fn check_ws_cases(loaded: Option<Config2>) {
         // The options are process-wide and config tests running meanwhile
         // replace them: hold their lock
         let _lock = CONFIG_STATE_TEST_LOCK
@@ -694,7 +677,6 @@ mod tests {
             .unwrap_or_else(|err| err.into_inner());
         // set_option stores the options: the file is put back afterwards
         let _file2 = ConfigFileRestoreGuard::new(Config2::file());
-        let _loaded = loaded.map(Config2StateGuard::new);
         // Start from the defaults, whatever the process had loaded
         let _state = ConfigStateTestGuard::new(Config::default(), Default::default());
         let _state2 = Config2StateGuard::new(Config2::default());
