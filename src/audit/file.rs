@@ -204,9 +204,6 @@ impl Folder {
     /// an error and left as it is. At most [`MAX_STATE`] bytes; never
     /// waits on a pipe.
     pub fn read_state(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        if !self.inner.exists(name) {
-            return Ok(None);
-        }
         let f = match self.inner.open_read(name)? {
             Some(f) => f,
             None => return Ok(None),
