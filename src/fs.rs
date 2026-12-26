@@ -765,7 +765,11 @@ impl TransferJob {
                 let download_path = format!("{}.download", get_string(&path));
                 let digest_path = format!("{}.digest", get_string(&path));
                 std::fs::remove_file(digest_path).ok();
-                if let Err(err) = std::fs::rename(download_path, &path) {
+                if let Err(err) = std::fs::rename(&download_path, &path) {
+                    // The target is in use (a file locked on Windows): the
+                    // original stays, so the temporary beside it goes rather
+                    // than lingering with its .download name (#524).
+                    std::fs::remove_file(&download_path).ok();
                     bail!("Failed to save {}: {}", get_string(&path), err);
                 }
                 filetime::set_file_mtime(
@@ -1913,6 +1917,62 @@ mod tests {
         assert_eq!(content("a"), "theirs");
         assert_eq!(content("b"), "mine");
         assert_eq!(content("new"), "theirs");
+    }
+
+    // #524: an upload whose final rename can't be done (the target is in use)
+    // must not leave its temporary .download behind; the original stays.
+    #[tokio::test]
+    async fn a_finish_whose_rename_fails_drops_the_download_and_keeps_the_target() {
+        use file_transfer_send_confirm_request::Union;
+        let dir = TestTempDir::new("nd_download_leftover");
+        std::fs::create_dir_all(&dir.path).unwrap();
+        // The target name is an existing directory, so renaming the file onto
+        // it fails on every platform (stands in for a file locked on Windows).
+        std::fs::create_dir(dir.join("locked")).unwrap();
+        std::fs::write(dir.join("locked").join("keep"), "mine").unwrap();
+        let mut job = TransferJob::new_write(
+            1,
+            JobType::Generic,
+            String::new(),
+            DataSource::FilePath(dir.path.clone()),
+            0,
+            false,
+            true,
+            true,
+        )
+        .with_files(vec![new_file_entry("locked")])
+        .unwrap();
+        let block = FileTransferBlock {
+            id: 1,
+            file_num: 0,
+            data: b"theirs".to_vec().into(),
+            ..Default::default()
+        };
+        job.confirm(&FileTransferSendConfirmRequest {
+            id: 1,
+            file_num: 0,
+            union: Some(Union::OffsetBlk(0)),
+            ..Default::default()
+        })
+        .await;
+        job.write(block).await.unwrap();
+        let download = format!("{}.download", get_string(&dir.join("locked")));
+        assert!(
+            std::path::Path::new(&download).exists(),
+            "the .download is there before the finish"
+        );
+        assert!(
+            job.finish_upload_file().is_err(),
+            "renaming onto a directory fails"
+        );
+        assert!(
+            !std::path::Path::new(&download).exists(),
+            "the .download must be gone after a failed finish"
+        );
+        assert!(
+            dir.join("locked").is_dir() && dir.join("locked").join("keep").exists(),
+            "the target stays as it was"
+        );
     }
 
     fn assert_err_contains(err: anyhow::Error, expected: &str) {
