@@ -229,8 +229,10 @@ where
                     share.written(w.folder(), total, count);
                 }
             }
-            // The marker follows what was written
-            if wanted != recorded && done.written == lines.len() {
+            // The marker follows what was written: "on" is the first line of
+            // its batch, "off" the last
+            let switched = if wanted { done.written > 0 } else { done.written == lines.len() };
+            if wanted != recorded && switched {
                 w.folder().write_state(SWITCH_NAME, if wanted { b"on" } else { b"off" })?;
             }
             // Records up to the last whole line are handled
