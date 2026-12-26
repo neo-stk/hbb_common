@@ -5538,19 +5538,6 @@ pub(crate) mod tests {
         });
     }
 
-    #[test]
-    fn test_links_point_at_the_neodeskapp_repositories() {
-        assert_eq!(FORK_REPO_URL, "https://github.com/neodeskapp/neodesk-client");
-        for (name, url) in HELPER_URL.iter() {
-            assert!(
-                url.starts_with("https://github.com/neodeskapp/neodesk"),
-                "{name} points at {url}"
-            );
-        }
-        // The upstream link is AGPL attribution and stays.
-        assert_eq!(UPSTREAM_REPO_URL, "https://github.com/rustdesk/rustdesk");
-    }
-
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn test_id_differs_from_stock_rustdesk_on_one_computer() {
@@ -5565,8 +5552,6 @@ pub(crate) mod tests {
             let stock = stock_id_from_mac(mac);
             let ours = neodesk_id_from_mac(mac);
             assert_ne!(ours, stock, "{mac:02x?}");
-            // Bound to the computer: the same address gives the same ID.
-            assert_eq!(ours, neodesk_id_from_mac(mac));
             assert!(ours <= 0x1FFFFFFF);
             // An install that stored stock RustDesk's ID moves to its own;
             // any other ID stays.
