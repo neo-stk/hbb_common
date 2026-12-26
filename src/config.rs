@@ -29,7 +29,7 @@ mod service_dir;
 pub use permanent_password::{
     compute_permanent_password_h1, decode_permanent_password_h1_from_storage,
     decode_preset_password_h1_from_storage, is_permanent_password_long_enough,
-    local_permanent_password_storage_is_usable_for_auth, permanent_password_storage_from_h1,
+    local_permanent_password_storage_is_usable_for_auth,
     preset_permanent_password_storage_is_usable_for_auth, ENCRYPT_MAX_LEN,
     PERMANENT_PASSWORD_MIN_LEN,
 };
@@ -2441,35 +2441,6 @@ impl Config {
         Self::clear_trusted_devices();
         config.store();
         Ok(true)
-    }
-
-    /// Sets the permanent password from its salted hash `h1` (SHA-256 of
-    /// the password and `salt`) and the salt, the way the NeoDesk server
-    /// hands over a password set in its console: the password itself never
-    /// reaches the device. It changes nothing when this process does not
-    /// hold the secrets or changing the permanent password is turned off,
-    /// and reports whether the password is now the stored one.
-    pub fn set_permanent_password_h1(h1: &[u8; 32], salt: &str) -> bool {
-        if !Self::holds_secrets() || Self::is_disable_change_permanent_password() {
-            return false;
-        }
-        let Some(storage) = permanent_password_storage_from_h1(h1, salt) else {
-            return false;
-        };
-        let mut config = CONFIG.write().unwrap();
-        match Self::apply_permanent_password_storage_for_sync(&mut config, &storage, salt) {
-            Ok(true) => {
-                // Raise the floor before storing, so a crash in between can't
-                // leave the new password counting the old trusts (#1298).
-                Self::clear_trusted_devices();
-                config.store();
-                drop(config);
-                true
-            }
-            // Already this password with this salt
-            Ok(false) => true,
-            Err(_) => false,
-        }
     }
 
     fn apply_permanent_password_storage_for_sync(
@@ -7155,44 +7126,6 @@ pub(crate) mod tests {
             "salt123"
         )
         .unwrap());
-    }
-
-    #[test]
-    fn test_permanent_password_from_h1_answers_the_password_login() {
-        let _guard = config_state_test_lock();
-        let salt = "server-made-salt";
-        let h1 = compute_permanent_password_h1("Console-Set-1", salt);
-        let storage = permanent_password_storage_from_h1(&h1, salt).unwrap();
-        let mut cfg = Config::default();
-        cfg.salt = "old-salt".to_owned();
-        assert!(Config::apply_permanent_password_storage_for_sync(&mut cfg, &storage, salt).unwrap());
-        assert_eq!(cfg.salt, salt);
-        // The stored hash is the one a viewer makes from the password and
-        // the salt the device hands out
-        assert_eq!(decode_permanent_password_h1_from_storage(&cfg.password), Some(h1));
-        assert!(local_permanent_password_storage_is_usable_for_auth(&cfg.password, &cfg.salt));
-        let other = compute_permanent_password_h1("Console-Set-2", salt);
-        assert_ne!(decode_permanent_password_h1_from_storage(&cfg.password), Some(other));
-    }
-
-    #[test]
-    fn test_permanent_password_from_h1_needs_a_salt() {
-        let h1 = compute_permanent_password_h1("Console-Set-1", "s");
-        assert!(permanent_password_storage_from_h1(&h1, "").is_none());
-        assert!(!Config::set_permanent_password_h1(&h1, ""));
-    }
-
-    #[test]
-    fn test_permanent_password_from_h1_needs_the_secrets() {
-        let h1 = compute_permanent_password_h1("Console-Set-1", "s");
-        // Not holding the secrets is process-wide: the other config tests
-        // wait until it is restored
-        let _lock = CONFIG_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let _guard = SecretsHolderGuard;
-        Config::set_holds_secrets(false);
-        assert!(!Config::set_permanent_password_h1(&h1, "s"));
     }
 
     #[test]

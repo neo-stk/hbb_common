@@ -22,8 +22,7 @@ const VERSION_LEN: usize = 2;
 /// [`super::Config::set_permanent_password`] takes any length, so a shorter
 /// password that is stored already keeps working, and so do the paths an
 /// organisation deploys with (`--password`, the mobile password link). A
-/// password the server hands over as its salted hash
-/// ([`super::Config::set_permanent_password_h1`]) has no length to check.
+/// password the server hands over as its salted hash has no length to check.
 pub const PERMANENT_PASSWORD_MIN_LEN: usize = 8;
 
 /// Whether `password` is long enough to become the permanent password when a
@@ -66,19 +65,6 @@ pub(super) fn encode_permanent_password_encrypted_storage_from_h1(
 ) -> Option<String> {
     let hashed_storage = encode_permanent_password_storage_from_h1(h1);
     encrypt_permanent_password_storage(&hashed_storage)
-}
-
-/// The stored form of a permanent password given as its salted hash `h1`
-/// (SHA-256 of the password and `salt`), as [`Config::set_permanent_password`]
-/// stores a typed one. None without a salt: the hash is bound to it.
-pub fn permanent_password_storage_from_h1(
-    h1: &[u8; PERMANENT_PASSWORD_H1_LEN],
-    salt: &str,
-) -> Option<String> {
-    if salt.is_empty() {
-        return None;
-    }
-    encode_permanent_password_encrypted_storage_from_h1(h1)
 }
 
 pub(super) fn decode_permanent_password_h1_from_hashed_storage(
