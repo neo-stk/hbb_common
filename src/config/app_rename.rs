@@ -18,8 +18,9 @@
 //!   start together (window, tray, server, service) wait for each other.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -178,27 +179,83 @@ fn carry_over_locked(
 
 /// Moves what `staging` holds into the folder `new_dir`, which exists
 /// without a config or with an older one, in place of what it has; the
-/// config file goes last.
+/// config file goes last. When a step fails, `new_dir` gets back what it had.
 fn merge(staging: &Path, new_dir: &Path, new_name: &str) -> io::Result<()> {
+    let replaced = staging.with_extension("replaced");
+    match fs::symlink_metadata(&replaced) {
+        Ok(meta) if meta.is_dir() => put_back(&replaced, new_dir)?,
+        // Never through a link
+        Ok(_) => fs::remove_dir_all(&replaced)?,
+        Err(_) => {}
+    }
+    if !replaced.exists() {
+        fs::create_dir(&replaced)?;
+    }
+    let mut moved = Vec::new();
+    let done = move_in(staging, new_dir, &replaced, new_name, &mut moved);
+    if done.is_ok() {
+        fs::remove_dir_all(staging).ok();
+        fs::remove_dir_all(&replaced).ok();
+    } else {
+        for (name, aside) in &moved {
+            let target = new_dir.join(name);
+            fs::rename(&target, staging.join(name)).ok();
+            fs::rename(aside, &target).ok();
+        }
+        // Stays when something in it couldn't go back
+        fs::remove_dir(&replaced).ok();
+    }
+    done
+}
+
+/// Moves what a failed merge had to leave in `replaced` back to `new_dir`. It
+/// can be the only copy: what `new_dir` has under the same name leaves it there.
+fn put_back(replaced: &Path, new_dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(replaced)? {
+        let entry = entry?;
+        let target = new_dir.join(entry.file_name());
+        if fs::symlink_metadata(&target).is_err() {
+            fs::rename(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// A path for `name` in `replaced` that nothing has yet.
+fn free_path(replaced: &Path, name: &OsStr) -> PathBuf {
+    let mut path = replaced.join(name);
+    let mut n = 1;
+    while fs::symlink_metadata(&path).is_ok() {
+        path = replaced.join(format!("{}.{n}", name.to_string_lossy()));
+        n += 1;
+    }
+    path
+}
+
+/// The moves of [`merge`]: what `new_dir` had goes to `replaced`, and the
+/// names it touched to `moved`, each with its path in `replaced`.
+fn move_in(
+    staging: &Path,
+    new_dir: &Path,
+    replaced: &Path,
+    new_name: &str,
+    moved: &mut Vec<(OsString, PathBuf)>,
+) -> io::Result<()> {
     let config = format!("{new_name}.toml");
     for entry in fs::read_dir(staging)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy() == config {
+        let name = entry?.file_name();
+        if name.to_string_lossy() == config {
             continue;
         }
-        let target = new_dir.join(entry.file_name());
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.is_dir() {
-                fs::remove_dir_all(&target)?;
-            } else {
-                fs::remove_file(&target)?;
-            }
+        let target = new_dir.join(&name);
+        let aside = free_path(replaced, &name);
+        if fs::symlink_metadata(&target).is_ok() {
+            fs::rename(&target, &aside)?;
         }
-        fs::rename(entry.path(), &target)?;
+        moved.push((name.clone(), aside));
+        fs::rename(staging.join(&name), &target)?;
     }
-    fs::rename(staging.join(&config), new_dir.join(&config))?;
-    fs::remove_dir_all(staging).ok();
-    Ok(())
+    fs::rename(staging.join(&config), new_dir.join(&config))
 }
 
 /// Copies `from` to the new folder `to`, the files at its top named for the
@@ -291,7 +348,6 @@ impl Drop for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     const OLD: &str = "NeoDesk Client";
     const NEW: &str = "NeoDesk Desktop";
@@ -490,6 +546,58 @@ mod tests {
         );
         assert!(new.join("peers").join(format!("{OLD} peer.toml")).exists());
         assert_eq!(fs::read(new.join("icons")).unwrap(), b"kept");
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_folder_the_old_config_cant_go_into_whole_stays_as_it_was() {
+        let base = temp_base("merge-fails");
+        let old = old_config(&base);
+        let new = base.join(NEW).join("config");
+        fs::create_dir_all(new.join("peers")).unwrap();
+        fs::write(new.join("peers").join("mine.toml"), b"mine").unwrap();
+        fs::write(new.join(format!("{NEW}2.toml")), b"written before").unwrap();
+        // The config file, which goes last, can't take the place of a folder
+        fs::create_dir(new.join(format!("{NEW}.toml"))).unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).is_err());
+        assert_eq!(
+            fs::read(new.join(format!("{NEW}2.toml"))).unwrap(),
+            b"written before"
+        );
+        assert_eq!(fs::read(new.join("peers").join("mine.toml")).unwrap(), b"mine");
+        assert!(!new.join(format!("{NEW}_local.toml")).exists());
+        assert!(!base.join(NEW).join(".config.replaced").exists());
+        // The next start carries it over
+        fs::remove_dir(new.join(format!("{NEW}.toml"))).unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).unwrap());
+        assert!(!base.join(NEW).join(".config.replaced").exists());
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn what_a_failed_merge_left_aside_is_not_lost() {
+        let base = temp_base("left-aside");
+        let old = old_config(&base);
+        let new = base.join(NEW).join("config");
+        let left = base.join(NEW).join(".config.replaced");
+        fs::create_dir_all(left.join("peers")).unwrap();
+        fs::write(left.join("peers").join("mine.toml"), b"mine").unwrap();
+        fs::write(left.join(format!("{NEW}2.toml")), b"mine").unwrap();
+        // The config file, which goes last, can't take the place of a folder
+        fs::create_dir_all(new.join(format!("{NEW}.toml"))).unwrap();
+        fs::write(new.join(format!("{NEW}2.toml")), b"written since").unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).is_err());
+        assert_eq!(fs::read(new.join("peers").join("mine.toml")).unwrap(), b"mine");
+        // Both have settings: both stay
+        assert_eq!(fs::read(left.join(format!("{NEW}2.toml"))).unwrap(), b"mine");
+        assert_eq!(
+            fs::read(new.join(format!("{NEW}2.toml"))).unwrap(),
+            b"written since"
+        );
+        // Gone once the old config is in
+        fs::remove_dir(new.join(format!("{NEW}.toml"))).unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).unwrap());
+        assert!(!left.exists());
         fs::remove_dir_all(&base).ok();
     }
 
