@@ -53,7 +53,7 @@ fn rotated(path: &Path, n: usize) -> PathBuf {
 fn rotates_at_the_limit_and_keeps_three_files() {
     let (b, dir) = base("rotate");
     let mut sink = sink(&b, &dir).with_limits(1000, 100_000, Duration::ZERO);
-    let path = sink.path();
+    let path = dir.join(FILE_NAME);
     for n in 0..10 {
         assert_eq!(sink.append(&[line(n, 100)]).unwrap().written, 1);
     }
@@ -75,7 +75,7 @@ fn rotates_at_the_limit_and_keeps_three_files() {
 fn the_hard_limit_holds_at_line_boundaries_for_a_whole_batch() {
     let (b, dir) = base("hard");
     let mut sink = sink(&b, &dir).with_limits(1000, 2000, Duration::from_secs(3600));
-    let path = sink.path();
+    let path = dir.join(FILE_NAME);
     for n in 0..11 {
         sink.append(&[line(n, 100)]).unwrap();
     }
@@ -92,7 +92,7 @@ fn the_hard_limit_holds_at_line_boundaries_for_a_whole_batch() {
 fn a_failed_rotation_keeps_the_trail_going_and_is_tried_again() {
     let (b, dir) = base("fail-rotate");
     let mut sink = sink(&b, &dir).with_limits(1000, 3000, Duration::ZERO);
-    let path = sink.path();
+    let path = dir.join(FILE_NAME);
     for n in 0..10 {
         sink.append(&[line(n, 100)]).unwrap();
     }
@@ -112,7 +112,7 @@ fn a_failed_rotation_keeps_the_trail_going_and_is_tried_again() {
 fn the_rotation_interval_counts_from_the_last_rotation_not_from_the_old_file() {
     let (b, dir) = base("rotate-age");
     let mut sink = sink(&b, &dir).with_limits(1000, 100_000, Duration::from_secs(3600));
-    let path = sink.path();
+    let path = dir.join(FILE_NAME);
     for n in 0..11 {
         sink.append(&[line(n, 100)]).unwrap();
     }
@@ -134,7 +134,7 @@ fn the_rotation_interval_counts_from_the_last_rotation_not_from_the_old_file() {
 fn a_rotation_time_from_a_clock_that_was_ahead_doesnt_hold_the_next_one() {
     let (b, dir) = base("rotate-ahead");
     let mut sink = sink(&b, &dir).with_limits(1000, 2000, Duration::from_secs(3600));
-    let path = sink.path();
+    let path = dir.join(FILE_NAME);
     for n in 0..10 {
         sink.append(&[line(n, 100)]).unwrap();
     }
@@ -154,7 +154,7 @@ fn a_rotation_time_from_a_clock_that_was_ahead_doesnt_hold_the_next_one() {
 fn half_a_line_from_a_crash_is_ended_before_the_next_line() {
     let (b, dir) = base("crash");
     let mut first = sink(&b, &dir);
-    let path = first.path();
+    let path = dir.join(FILE_NAME);
     first.append(&[line(1, 50)]).unwrap();
     let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(b"{\"n\":2,\"p\":\"xx").unwrap();
@@ -265,7 +265,7 @@ mod unix_rules {
         unsafe { libc::umask(old) };
         done.unwrap();
         assert_eq!(mode(&dir), 0o750);
-        assert_eq!(mode(&s.path()), 0o640);
+        assert_eq!(mode(&dir.join(FILE_NAME)), 0o640);
         let me = unsafe { libc::geteuid() };
         assert_eq!(fs::metadata(&dir).unwrap().uid(), me);
         fs::remove_dir_all(&b).unwrap();
@@ -304,7 +304,7 @@ mod unix_rules {
         assert!(refused(&mut s).starts_with("parent_writable:"));
         assert_eq!(snapshot(&b), before, "the parent was changed");
         assert!(!dir.exists(), "a folder was made");
-        assert!(s.unusable().map_or(false, |r| r.starts_with("parent_writable:")));
+        assert!(s.unusable.map_or(false, |(r, _)| r.starts_with("parent_writable:")));
         fs::remove_dir_all(&b).unwrap();
     }
 
@@ -391,7 +391,7 @@ mod unix_rules {
         assert_eq!(refused(&mut s), "not_a_folder");
         s.unusable = Some(("not_a_folder".into(), Instant::now()));
         assert_eq!(s.append(&[line(2, 50)]).unwrap().written, 1);
-        assert_eq!(s.unusable(), None);
+        assert_eq!(s.unusable, None);
         fs::remove_dir_all(&b).unwrap();
     }
 

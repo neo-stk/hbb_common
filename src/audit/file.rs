@@ -209,24 +209,12 @@ impl Folder {
         self.inner.still_ours()
     }
 
-    fn open_file(&self, name: &str, append: bool) -> io::Result<File> {
-        self.inner.open_file(name, append)
-    }
-
-    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.inner.rename(from, to)
-    }
-
-    fn exists(&self, name: &str) -> bool {
-        self.inner.exists(name)
-    }
-
     /// Reads a small state file: None when there is none. A name that
     /// holds anything but a regular file of this process with one link is
     /// an error and left as it is. At most [`MAX_STATE`] bytes; never
     /// waits on a pipe.
     pub fn read_state(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        if !self.exists(name) {
+        if !self.inner.exists(name) {
             return Ok(None);
         }
         let f = match self.inner.open_read(name)? {
@@ -272,14 +260,14 @@ impl Folder {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
-        if !self.exists(name) {
+        if !self.inner.exists(name) {
             return Err(err);
         }
         #[cfg(test)]
         if tests::FAIL_OLD_STATE.with(|f| f.get()) {
             return Err(other("an old state file refused for the test"));
         }
-        let mut f = self.open_file(name, false)?;
+        let mut f = self.inner.open_file(name, false)?;
         f.write_all(bytes)?;
         f.set_len(bytes.len() as u64)?;
         f.sync_data()
@@ -287,7 +275,7 @@ impl Folder {
 
     /// Removes a state file; nothing when there is none.
     pub fn remove_state(&self, name: &str) -> io::Result<()> {
-        if self.exists(name) {
+        if self.inner.exists(name) {
             self.inner.remove(name)?;
         }
         Ok(())
@@ -352,10 +340,6 @@ impl FileSink {
         self
     }
 
-    pub fn path(&self) -> PathBuf {
-        self.dir.join(FILE_NAME)
-    }
-
     /// The folder, held and checked: made when `create` and missing; None
     /// when it is missing and `create` is false. While it is unusable this
     /// answers the same reason without looking, until the next look is due.
@@ -404,11 +388,6 @@ impl FileSink {
         unavailable(reason)
     }
 
-    /// The reason the folder is unusable, while it is.
-    pub fn unusable(&self) -> Option<&str> {
-        self.unusable.as_ref().map(|(r, _)| r.as_str())
-    }
-
     /// Runs `f` with the folder's lock held, waiting for it at most the
     /// lock bound. The folder is made when it is missing.
     pub fn locked<R>(&mut self, f: impl FnOnce(&mut Locked<'_>) -> io::Result<R>) -> io::Result<R> {
@@ -416,7 +395,7 @@ impl FileSink {
         self.folder(true)?;
         let lock = {
             let folder = self.folder.as_ref().ok_or_else(|| other("no folder"))?;
-            folder.open_file(LOCK_NAME, false)?
+            folder.inner.open_file(LOCK_NAME, false)?
         };
         let deadline = Instant::now() + wait;
         loop {
@@ -439,9 +418,6 @@ impl FileSink {
 
     /// Appends `lines` (each without its line break) under the lock.
     pub fn append(&mut self, lines: &[String]) -> io::Result<Appended> {
-        if lines.is_empty() {
-            return Ok(Appended { written: 0 });
-        }
         self.locked(|w| w.append(lines))
     }
 }
@@ -463,7 +439,7 @@ impl Locked<'_> {
         }
         let may_rotate = {
             let folder = self.folder();
-            let len = folder.open_file(FILE_NAME, true)?.metadata()?.len();
+            let len = folder.inner.open_file(FILE_NAME, true)?.metadata()?.len();
             len >= self.sink.max_bytes && self.may_rotate(folder)
         };
         if may_rotate {
@@ -478,7 +454,7 @@ impl Locked<'_> {
                 }
             }
         }
-        let mut file = self.folder().open_file(FILE_NAME, true)?;
+        let mut file = self.folder().inner.open_file(FILE_NAME, true)?;
         let len = file.metadata()?.len();
         // The budget holds at line boundaries: a line that doesn't fit
         // whole isn't started
@@ -562,11 +538,11 @@ fn rotate(folder: &Folder) -> io::Result<()> {
     }
     for n in (1..KEEP).rev() {
         let from = rotated_name(n);
-        if folder.exists(&from) {
-            folder.rename(&from, &rotated_name(n + 1))?;
+        if folder.inner.exists(&from) {
+            folder.inner.rename(&from, &rotated_name(n + 1))?;
         }
     }
-    folder.rename(FILE_NAME, &rotated_name(1))?;
+    folder.inner.rename(FILE_NAME, &rotated_name(1))?;
     folder.inner.sync();
     Ok(())
 }
