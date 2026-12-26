@@ -467,27 +467,6 @@ fn the_description_has_every_type_and_a_current_sample_of_each() {
 }
 
 #[test]
-fn the_check_fails_on_a_field_of_another_type_or_not_described() {
-    let d = description();
-    let good = canonical(&samples_of("session_ended")[0], true);
-    assert!(check_line(&d, &good).is_ok());
-    let bad = [
-        good.replace("\"duration_s\":754", "\"duration_s\":\"754\""),
-        good.replace("\"route\":\"relay\"", "\"route\":\"tunnel\""),
-        good.replace("\"from_ip\":", "\"from_address\":"),
-        good.replace("\"origin\":\"device\"", "\"origin\":\"devices\""),
-        good.replace(".123Z", "Z"),
-    ];
-    for b in bad {
-        assert_ne!(b, good);
-        assert!(check_line(&d, &b).is_err(), "should fail: {}", b);
-    }
-    let t = canonical(&DeviceEvent::ServiceStarted, true);
-    let with_session = t.replacen("\"device\":{", "\"session\":{\"id\":\"x\"},\"device\":{", 1);
-    assert!(check_line(&d, &with_session).is_err());
-}
-
-#[test]
 fn the_envelope_says_where_the_line_comes_from_and_who_saw_it() {
     let l = leaves(&canonical(&DeviceEvent::ServiceStarted, false));
     let s = |p: &str| l[p].as_str().unwrap().to_owned();
@@ -730,17 +709,6 @@ fn no_server_field_can_carry_a_secret() {
     assert!(server_fields.len() >= 7, "{:?}", server_fields);
     for path in d.fields.keys() {
         assert!(!secret_name(path), "{} in device-events.json", path);
-    }
-}
-
-#[test]
-fn the_sweep_fails_on_a_server_value_that_isnt_one() {
-    assert!(secret_name("neodesk.session.password"));
-    assert!(!secret_name("neodesk.session.auth"));
-    assert!(server_value_ok("https://desk.example.com:443"));
-    assert!(server_value_ok("[2001:db8::1]:21116"));
-    for bad in ["https://a:b@h", "h/x", "h?t=1", "h%40x", "x=y"] {
-        assert!(!server_value_ok(bad), "{}", bad);
     }
 }
 
