@@ -586,19 +586,6 @@ pub(crate) mod unix {
         Ok(st)
     }
 
-    fn lstat(path: &Path) -> io::Result<Option<libc::stat>> {
-        let p = cstr(path.as_os_str().as_bytes())?;
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::lstat(p.as_ptr(), &mut st) } != 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::NotFound {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-        Ok(Some(st))
-    }
-
     /// lstat of a name in a folder, without following a link.
     fn stat_at(dir: RawFd, name: &CString) -> io::Result<Option<libc::stat>> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -658,7 +645,7 @@ pub(crate) mod unix {
         let mut chain: Vec<&Path> = parent.ancestors().take_while(|p| p.starts_with(base)).collect();
         chain.reverse();
         for p in chain {
-            match lstat(p)? {
+            match stat_at(libc::AT_FDCWD, &cstr(p.as_os_str().as_bytes())?)? {
                 Some(st) => {
                     if let Err(reason) = component_ok(&st) {
                         return Err(unavailable(format!("{}:{}", reason, p.display())));
