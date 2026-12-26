@@ -19,7 +19,7 @@
 
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 
@@ -120,29 +120,60 @@ pub(super) fn carry_over_with(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let _lock = Lock::take(&parent.join(format!(".{base}.carry.lock")))?;
-    // Another process carried it over while this one waited
-    if !takes_old_config(old_dir, new_dir, old_name, new_name) {
-        return Ok(false);
-    }
+    let lock_path = parent.join(format!(".{base}.carry.lock"));
+    let _lock = Lock::take(&lock_path)?;
     let staging = parent.join(format!(".{base}.carrying"));
+    let mut tries = 1;
+    let done = loop {
+        // Another process may have carried it over while this one waited
+        if !takes_old_config(old_dir, new_dir, old_name, new_name) {
+            break Ok(false);
+        }
+        match carry_over_locked(old_dir, new_dir, &staging, old_name, new_name, copy) {
+            // Without its config the app makes a new ID, which then stays:
+            // a file another program holds open for a moment is tried again
+            Err(_) if tries < COPY_TRIES => {
+                tries += 1;
+                std::thread::sleep(COPY_WAIT);
+            }
+            done => break done.map(|_| true),
+        }
+    };
+    if done.is_ok() {
+        // No process that still waits for it copies anything now
+        fs::remove_file(&lock_path).ok();
+    }
+    done
+}
+
+/// How often a copy that fails is made before the app goes on without it.
+const COPY_TRIES: usize = 5;
+const COPY_WAIT: Duration = Duration::from_millis(200);
+
+/// Copies the old config to `staging` and puts it in the place of `new_dir`.
+fn carry_over_locked(
+    old_dir: &Path,
+    new_dir: &Path,
+    staging: &Path,
+    old_name: &str,
+    new_name: &str,
+    copy: &CopyFile,
+) -> io::Result<()> {
     if staging.exists() {
         // A copy a crash left behind
-        fs::remove_dir_all(&staging)?;
+        fs::remove_dir_all(staging)?;
     }
-    if let Err(err) = copy_renamed(old_dir, &staging, old_name, new_name, copy) {
-        fs::remove_dir_all(&staging).ok();
-        return Err(err);
-    }
-    let done = if new_dir.exists() {
-        merge(&staging, new_dir, new_name)
-    } else {
-        fs::rename(&staging, new_dir)
-    };
+    let done = copy_renamed(old_dir, staging, old_name, new_name, copy).and_then(|_| {
+        if new_dir.exists() {
+            merge(staging, new_dir, new_name)
+        } else {
+            fs::rename(staging, new_dir)
+        }
+    });
     if done.is_err() {
-        fs::remove_dir_all(&staging).ok();
+        fs::remove_dir_all(staging).ok();
     }
-    done.map(|_| true)
+    done
 }
 
 /// Moves what `staging` holds into the folder `new_dir`, which exists
@@ -213,33 +244,35 @@ pub(super) fn copy_tree(from: &Path, to: &Path, copy: &CopyFile) -> io::Result<(
     Ok(())
 }
 
-/// A folder only one process at a time can make: the lock of a carry-over.
-/// A lock older than [`Lock::STALE`] is one a crash left behind, and so is
-/// one from that far ahead: the clock was set back since.
-struct Lock(PathBuf);
+/// A file only one process at a time can lock: the lock of a carry-over. The
+/// system lets go of it when its process ends, also in a crash.
+struct Lock(fs::File);
 
 impl Lock {
-    const STALE: Duration = Duration::from_secs(60);
     const WAIT: Duration = Duration::from_millis(100);
     const TRIES: usize = 300;
 
     fn take(path: &Path) -> io::Result<Self> {
+        // The lock of an earlier version is a folder, which a crash leaves behind
+        fs::remove_dir(path).ok();
+        let mut open = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            // As root in a person's folder: never through a link of theirs
+            use std::os::unix::fs::OpenOptionsExt;
+            open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = open
+            .write(true)
+            .create(true)
+            .open(path)
+            // One that root left in the person's folder
+            .or_else(|_| open.read(true).write(false).create(false).open(path))?;
         for _ in 0..Self::TRIES {
-            match fs::create_dir(path) {
-                Ok(()) => return Ok(Self(path.to_owned())),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .map(|time| time.elapsed().unwrap_or_else(|ahead| ahead.duration()))
-                        .map_or(false, |age| age > Self::STALE);
-                    if stale {
-                        fs::remove_dir(path).ok();
-                    } else {
-                        std::thread::sleep(Self::WAIT);
-                    }
-                }
-                Err(err) => return Err(err),
+            match file.try_lock() {
+                // A disk without locks doesn't keep the app from its config
+                Ok(()) | Err(fs::TryLockError::Error(_)) => return Ok(Self(file)),
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Self::WAIT),
             }
         }
         Err(io::Error::new(
@@ -251,13 +284,14 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        fs::remove_dir(&self.0).ok();
+        self.0.unlock().ok();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     const OLD: &str = "NeoDesk Client";
     const NEW: &str = "NeoDesk Desktop";
@@ -516,20 +550,41 @@ mod tests {
 
     #[test]
     fn a_lock_a_crash_left_behind_does_not_block() {
-        let now = std::time::SystemTime::now();
-        let age = Duration::from_secs(600);
-        // The second one is from before the clock was set back
-        for made in [now - age, now + age] {
-            let base = temp_base("stale-lock");
+        for folder in [false, true] {
+            let base = temp_base("left-lock");
             let old = old_config(&base);
             let new = base.join(NEW).join("config");
             let lock = base.join(NEW).join(".config.carry.lock");
-            fs::create_dir_all(&lock).unwrap();
-            filetime::set_file_mtime(&lock, filetime::FileTime::from_system_time(made)).unwrap();
+            fs::create_dir_all(base.join(NEW)).unwrap();
+            if folder {
+                fs::create_dir(&lock).unwrap();
+            } else {
+                fs::write(&lock, b"").unwrap();
+            }
+            let start = std::time::Instant::now();
             assert!(carry_over(&old, &new, OLD, NEW).unwrap());
+            assert!(start.elapsed() < Duration::from_secs(10));
             assert!(!lock.exists());
             fs::remove_dir_all(&base).ok();
         }
+    }
+
+    #[test]
+    fn a_copy_that_fails_once_is_made_again() {
+        let base = temp_base("once");
+        let old = old_config(&base);
+        let new = base.join(NEW).join("config");
+        let failed = std::cell::Cell::new(false);
+        let copy = move |from: &Path, to: &Path| {
+            if failed.replace(true) {
+                fs::copy(from, to).map(|_| ())
+            } else {
+                Err(io::Error::new(io::ErrorKind::Other, "in use"))
+            }
+        };
+        assert!(carry_over_with(&old, &new, OLD, NEW, &copy).unwrap());
+        assert!(has_config(&new, NEW));
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]
