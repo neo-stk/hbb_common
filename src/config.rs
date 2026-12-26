@@ -759,15 +759,13 @@ impl Config2 {
             // a copy an older version stored stays as it is
             // (neodeskapp/neodesk#680)
             config.unlock_pin = stored.unlock_pin.clone();
+            // The file's secret options stay as they are (L442)
+            keep_secret_options(&mut config.options, &stored.options);
         } else {
             config.unlock_pin = keep_encrypted_storage_if_plaintext_unchanged(
                 &config.unlock_pin,
                 &stored.unlock_pin,
             );
-        }
-        if !Config::holds_secrets() || Config::secrets_in_memory() {
-            // The file's secret options stay as they are (L442)
-            keep_secret_options(&mut config.options, &stored.options);
         }
         if !Config::holds_secrets() && !Config::secrets_in_memory() {
             // A process that holds no secrets (the person's window) shares this
