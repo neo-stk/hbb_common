@@ -96,10 +96,12 @@ impl Pipeline {
         let (tx, rx) = sync_channel(capacity.max(1));
         let counts = Arc::new(Counts::default());
         let shared = counts.clone();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("device-audit".to_owned())
             .spawn(move || run(rx, deliver, shared, retry_every))
-            .ok();
+        {
+            log::error!("device audit: no writer thread, nothing is written: {}", err);
+        }
         Self { tx, counts }
     }
 
