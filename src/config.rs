@@ -2770,7 +2770,25 @@ impl Config {
     /// the list for an id is full.
     pub const MAX_TRUSTED_PER_ID: usize = 10;
 
+    /// The entries to keep when the list is stored again: the ones that count,
+    /// and the future-dated ones after the floor, which count once the clock is
+    /// right (#1298).
+    fn stored_trusted_devices() -> Vec<TrustedDevice> {
+        let config2 = CONFIG2.read().unwrap();
+        let (decrypted, succ, _) =
+            decrypt_str_or_original(&config2.trusted_devices, PASSWORD_ENC_VERSION);
+        if !succ {
+            return Default::default();
+        }
+        let mut devices: Vec<TrustedDevice> = serde_json::from_str(&decrypted).unwrap_or_default();
+        devices.retain(|d| d.valid() && d.time > config2.trusted_floor);
+        devices
+    }
+
     pub fn add_trusted_device(device: TrustedDevice) {
+        // Read before the floor goes down below, so that no entry the floor
+        // ended comes back.
+        let mut devices = Self::stored_trusted_devices();
         // A floor in the future (a clock set back, or a future value synced in)
         // must not block new trusts forever: bring it down to now, so a trust
         // given from now on counts. The trust's own time is left alone, since
@@ -2784,7 +2802,6 @@ impl Config {
                 TRUSTED_DEVICES.write().unwrap().1 = false;
             }
         }
-        let mut devices = Self::get_trusted_devices();
         // One entry per caller id and name: the same account trusting this
         // device again (it lost its key, or the device replaced it) replaces
         // its old key, so the list shows one row per computer and account, and
@@ -2826,7 +2843,7 @@ impl Config {
     }
 
     pub fn remove_trusted_devices(keys: &Vec<Bytes>) {
-        let mut devices = Self::get_trusted_devices();
+        let mut devices = Self::stored_trusted_devices();
         devices.retain(|d| !keys.contains(&d.key));
         Self::set_trusted_devices(devices);
     }
@@ -5318,6 +5335,30 @@ pub(crate) mod tests {
             decrypt_str_or_original(&Config2::get().trusted_devices, PASSWORD_ENC_VERSION);
         let stored: Vec<TrustedDevice> = serde_json::from_str(&json).unwrap_or_default();
         assert_eq!(stored.len(), 1, "the future-dated entry stays in the file");
+    }
+
+    #[test]
+    fn trusting_or_removing_another_computer_keeps_a_future_dated_trust() {
+        let _lock = config_state_test_lock();
+        let _state2 = Config2StateGuard::new(Config2::default());
+        *TRUSTED_DEVICES.write().unwrap() = Default::default();
+        let now = crate::get_time();
+        let ids = || {
+            let mut ids: Vec<_> = Config::stored_trusted_devices().into_iter().map(|d| d.id).collect();
+            ids.sort();
+            ids
+        };
+        Config::set_trusted_devices(vec![trusted_test_device(1, "a", now + 3_600_000)]);
+        Config::add_trusted_device(trusted_test_device(2, "b", now));
+        assert_eq!(ids(), ["a", "b"]);
+        Config::remove_trusted_devices(&vec![Bytes::from(vec![2u8; 32])]);
+        assert_eq!(ids(), ["a"]);
+
+        // One the floor ended doesn't come back when a new trust brings a
+        // floor in the future down.
+        CONFIG2.write().unwrap().trusted_floor = now + 7_200_000;
+        Config::add_trusted_device(trusted_test_device(2, "b", now + 60_000));
+        assert_eq!(ids(), ["b"]);
     }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
