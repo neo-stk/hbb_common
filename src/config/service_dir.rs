@@ -319,10 +319,7 @@ mod secure {
                 }
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::Other,
-            "another account keeps making the folder",
-        ))
+        Err(io::Error::other("another account keeps making the folder"))
     }
 
     fn aside_path(root: &Path) -> PathBuf {
@@ -330,10 +327,7 @@ mod secure {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|time| time.as_secs())
-            .unwrap_or_default();
+        let time = crate::get_time() / 1000;
         root.with_file_name(format!("{name}.untrusted-{time}"))
     }
 
@@ -597,7 +591,7 @@ mod tests {
         // The copy of one file fails, as on a full disk
         let copy = |from: &Path, to: &Path| {
             if from.ends_with("NeoDesk Client2.toml") {
-                Err(io::Error::new(io::ErrorKind::Other, "no space left"))
+                Err(io::Error::other("no space left"))
             } else {
                 fs::copy(from, to).map(|_| ())
             }

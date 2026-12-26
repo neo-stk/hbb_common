@@ -223,7 +223,7 @@ const ID: &str = "0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f";
 
 /// A sink in a fresh test folder whose base counts as trusted, and the
 /// audit folder's path.
-fn test_sink(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+pub(crate) fn test_sink(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let base = file::tests_dir(name);
     std::fs::create_dir_all(&base).unwrap();
     #[cfg(unix)]
@@ -235,17 +235,14 @@ fn test_sink(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     (base, dir)
 }
 
-fn sink_at(base: &std::path::Path, dir: &std::path::Path) -> FileSink {
+pub(crate) fn sink_at(base: &std::path::Path, dir: &std::path::Path) -> FileSink {
     FileSink::new(dir.to_owned()).with_trust_base(base.to_owned())
 }
 
 /// A sink no line fits into, as on a full disk: the file is over its limit
 /// and was rotated just now.
 fn full_sink_at(base: &std::path::Path, dir: &std::path::Path) -> FileSink {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = crate::get_time() / 1000;
     let mut sink = sink_at(base, dir).with_limits(1, 1, std::time::Duration::from_secs(3600));
     sink.locked(|w| w.folder().write_state("device-audit.rotated", now.to_string().as_bytes()))
         .unwrap();

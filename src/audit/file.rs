@@ -59,7 +59,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// The file is rotated at this size.
 pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -149,16 +149,6 @@ pub fn status() -> Option<String> {
 
 static STATUS: Mutex<Option<String>> = Mutex::new(None);
 
-fn other(msg: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, msg.to_owned())
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// Mode of a state file: readable by the group (the Wazuh agent's) or
 /// by its owner only (the watcher's key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,9 +214,18 @@ impl Folder {
         let mut buf = Vec::new();
         f.take(MAX_STATE as u64 + 1).read_to_end(&mut buf)?;
         if buf.len() > MAX_STATE {
-            return Err(other("a state file over its limit"));
+            return Err(io::Error::other("a state file over its limit"));
         }
         Ok(Some(buf))
+    }
+
+    /// The number a small state file holds; None when there is no such file
+    /// or no number in it.
+    pub(super) fn read_number(&self, name: &str) -> io::Result<Option<u64>> {
+        Ok(self
+            .read_state(name)?
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| s.trim().parse().ok()))
     }
 
     /// Replaces a small state file: written to a new file made exclusively
@@ -238,7 +237,7 @@ impl Folder {
     pub fn write_state_mode(&self, name: &str, bytes: &[u8], mode: StateMode) -> io::Result<()> {
         #[cfg(test)]
         if tests::FAIL_NEW_STATE.with(|f| f.get()) {
-            return Err(other("a new state file refused for the test"));
+            return Err(io::Error::other("a new state file refused for the test"));
         }
         let tmp = format!("{}.tmp-{}", name, uuid::Uuid::new_v4().simple());
         let mut f = self.inner.create_new(&tmp, mode)?;
@@ -265,7 +264,7 @@ impl Folder {
         }
         #[cfg(test)]
         if tests::FAIL_OLD_STATE.with(|f| f.get()) {
-            return Err(other("an old state file refused for the test"));
+            return Err(io::Error::other("an old state file refused for the test"));
         }
         let mut f = self.inner.open_file(name, false)?;
         f.write_all(bytes)?;
@@ -295,13 +294,6 @@ pub struct FileSink {
     trust_base: PathBuf,
     /// While the folder is unusable: its reason and the next look.
     unusable: Option<(String, Instant)>,
-}
-
-/// What a batch came to: how many of the lines were written whole, in
-/// order from the first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Appended {
-    pub written: usize,
 }
 
 impl FileSink {
@@ -394,7 +386,7 @@ impl FileSink {
         let wait = self.lock_wait;
         self.folder(true)?;
         let lock = {
-            let folder = self.folder.as_ref().ok_or_else(|| other("no folder"))?;
+            let folder = self.folder.as_ref().ok_or_else(|| io::Error::other("no folder"))?;
             folder.inner.open_file(LOCK_NAME, false)?
         };
         let deadline = Instant::now() + wait;
@@ -416,8 +408,9 @@ impl FileSink {
         result
     }
 
-    /// Appends `lines` (each without its line break) under the lock.
-    pub fn append(&mut self, lines: &[String]) -> io::Result<Appended> {
+    /// Appends `lines` (each without its line break) under the lock. Answers
+    /// how many of them were written whole, in order from the first.
+    pub fn append(&mut self, lines: &[String]) -> io::Result<usize> {
         self.locked(|w| w.append(lines))
     }
 }
@@ -433,9 +426,10 @@ impl Locked<'_> {
     }
 
     /// Appends `lines` in one write, rotating first when the file is due.
-    pub fn append(&mut self, lines: &[String]) -> io::Result<Appended> {
+    /// Answers how many of them were written whole, in order from the first.
+    pub fn append(&mut self, lines: &[String]) -> io::Result<usize> {
         if lines.is_empty() {
-            return Ok(Appended { written: 0 });
+            return Ok(0);
         }
         let may_rotate = {
             let folder = self.folder();
@@ -446,7 +440,7 @@ impl Locked<'_> {
             match rotate(self.folder()) {
                 Ok(()) => {
                     self.sink.rotate_retry_at = None;
-                    let _ = self.folder().write_state(ROTATED_NAME, now_secs().to_string().as_bytes());
+                    let _ = self.folder().write_state(ROTATED_NAME, (crate::get_time() / 1000).to_string().as_bytes());
                 }
                 Err(err) => {
                     log::warn!("device audit: rotation failed, trying again later: {}", err);
@@ -493,10 +487,10 @@ impl Locked<'_> {
                 .iter()
                 .filter(|b| **b == b'\n')
                 .count();
-            return Ok(Appended { written: whole });
+            return Ok(whole);
         }
         file.sync_data()?;
-        Ok(Appended { written: taken })
+        Ok(taken)
     }
 
     /// Whether a rotation is allowed now: not while a failed one waits for
@@ -509,17 +503,11 @@ impl Locked<'_> {
                 return false;
             }
         }
-        let last = folder
-            .read_state(ROTATED_NAME)
-            .ok()
-            .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-        match last {
-            Some(t) => now_secs()
+        match folder.read_number(ROTATED_NAME) {
+            Ok(Some(t)) => (crate::get_time() as u64 / 1000)
                 .checked_sub(t)
                 .map_or(true, |age| age >= self.sink.min_rotate_age.as_secs()),
-            None => true,
+            _ => true,
         }
     }
 }
@@ -534,7 +522,7 @@ fn rotated_name(n: usize) -> String {
 fn rotate(folder: &Folder) -> io::Result<()> {
     #[cfg(test)]
     if tests::FAIL_ROTATION.with(|f| f.get()) {
-        return Err(other("rotation refused for the test"));
+        return Err(io::Error::other("rotation refused for the test"));
     }
     for n in (1..KEEP).rev() {
         let from = rotated_name(n);
@@ -579,7 +567,7 @@ pub(crate) mod unix {
     pub const PRIVATE_MODE: u32 = 0o600;
 
     fn cstr(s: &[u8]) -> io::Result<CString> {
-        CString::new(s).map_err(|_| other("a name with a NUL"))
+        CString::new(s).map_err(|_| io::Error::other("a name with a NUL"))
     }
 
     fn euid() -> u32 {
@@ -733,8 +721,8 @@ pub(crate) mod unix {
             // other's new folder before its owner and mode are set
             static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _one = CREATING.lock().unwrap_or_else(|e| e.into_inner());
-            let parent_path = path.parent().ok_or_else(|| other("no parent folder"))?;
-            let name = cstr(path.file_name().ok_or_else(|| other("no folder name"))?.as_bytes())?;
+            let parent_path = path.parent().ok_or_else(|| io::Error::other("no parent folder"))?;
+            let name = cstr(path.file_name().ok_or_else(|| io::Error::other("no folder name"))?.as_bytes())?;
             check_chain(parent_path, base)?;
             let p = cstr(parent_path.as_os_str().as_bytes())?;
             let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
@@ -1205,7 +1193,7 @@ pub(crate) mod windows {
 
     impl Pinned {
         pub fn open_or_create(dir: &Path) -> io::Result<Pinned> {
-            let parent = dir.parent().ok_or_else(|| other("no parent folder"))?;
+            let parent = dir.parent().ok_or_else(|| io::Error::other("no parent folder"))?;
             check_chain(parent)?;
             create(dir)?;
             let handle = pin(dir).map_err(|_| unavailable("not_a_folder"))?;

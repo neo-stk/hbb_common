@@ -1,6 +1,8 @@
 use super::*;
+use crate::audit::tests::{sink_at as sink, test_sink as base};
 use std::cell::Cell;
 use std::fs;
+use std::time::SystemTime;
 
 thread_local! {
     /// Makes this thread's rotations fail, as a reader that holds the file
@@ -10,24 +12,6 @@ thread_local! {
     pub static FAIL_NEW_STATE: Cell<bool> = Cell::new(false);
     /// Makes this thread's writes in the place of an old state file fail.
     pub static FAIL_OLD_STATE: Cell<bool> = Cell::new(false);
-}
-
-/// A base folder for a test, trusted like the root (ours, 0755), and the
-/// audit folder's path in it.
-fn base(name: &str) -> (PathBuf, PathBuf) {
-    let base = tests_dir(name);
-    fs::create_dir_all(&base).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let dir = base.join("audit");
-    (base, dir)
-}
-
-fn sink(base: &Path, dir: &Path) -> FileSink {
-    FileSink::new(dir.to_owned()).with_trust_base(base.to_owned())
 }
 
 /// A JSON line of `len` bytes with its line break.
@@ -55,7 +39,7 @@ fn rotates_at_the_limit_and_keeps_three_files() {
     let mut sink = sink(&b, &dir).with_limits(1000, 100_000, Duration::ZERO);
     let path = dir.join(FILE_NAME);
     for n in 0..10 {
-        assert_eq!(sink.append(&[line(n, 100)]).unwrap().written, 1);
+        assert_eq!(sink.append(&[line(n, 100)]).unwrap(), 1);
     }
     assert_eq!(fs::metadata(&path).unwrap().len(), 1000);
     assert!(!rotated(&path, 1).exists());
@@ -81,7 +65,7 @@ fn the_hard_limit_holds_at_line_boundaries_for_a_whole_batch() {
     }
     assert!(rotated(&path, 1).exists());
     let batch: Vec<String> = (100..130).map(|n| line(n, 100)).collect();
-    assert_eq!(sink.append(&batch).unwrap().written, 19);
+    assert_eq!(sink.append(&batch).unwrap(), 19);
     assert_eq!(fs::metadata(&path).unwrap().len(), 2000);
     let err = sink.append(&[line(200, 100)]).unwrap_err();
     assert!(err.get_ref().map_or(false, |e| e.is::<Full>()), "{}", err);
@@ -98,7 +82,7 @@ fn a_failed_rotation_keeps_the_trail_going_and_is_tried_again() {
     }
     FAIL_ROTATION.with(|f| f.set(true));
     for n in 10..15 {
-        assert_eq!(sink.append(&[line(n, 100)]).unwrap().written, 1, "line {} lost", n);
+        assert_eq!(sink.append(&[line(n, 100)]).unwrap(), 1, "line {} lost", n);
     }
     assert!(!rotated(&path, 1).exists());
     FAIL_ROTATION.with(|f| f.set(false));
@@ -138,11 +122,11 @@ fn a_rotation_time_from_a_clock_that_was_ahead_doesnt_hold_the_next_one() {
     for n in 0..10 {
         sink.append(&[line(n, 100)]).unwrap();
     }
-    let ahead = now_secs() + 365 * 24 * 3600;
+    let ahead = crate::get_time() / 1000 + 365 * 24 * 3600;
     sink.locked(|w| w.folder().write_state(ROTATED_NAME, ahead.to_string().as_bytes()))
         .unwrap();
     for n in 10..21 {
-        assert_eq!(sink.append(&[line(n, 100)]).unwrap().written, 1, "line {} lost", n);
+        assert_eq!(sink.append(&[line(n, 100)]).unwrap(), 1, "line {} lost", n);
     }
     assert_eq!(lines_of(&rotated(&path, 1)).len(), 10);
     // The time of that rotation counts again
@@ -213,7 +197,7 @@ fn a_held_lock_doesnt_stall_the_writer() {
     assert_eq!(s.append(&[line(2, 50)]).unwrap_err().kind(), io::ErrorKind::TimedOut);
     assert!(started.elapsed() < Duration::from_secs(2));
     holder.unlock().unwrap();
-    assert_eq!(s.append(&[line(3, 50)]).unwrap().written, 1);
+    assert_eq!(s.append(&[line(3, 50)]).unwrap(), 1);
     fs::remove_dir_all(&b).unwrap();
 }
 
@@ -390,7 +374,7 @@ mod unix_rules {
         fs::remove_file(&dir).unwrap();
         assert_eq!(refused(&mut s), "not_a_folder");
         s.unusable = Some(("not_a_folder".into(), Instant::now()));
-        assert_eq!(s.append(&[line(2, 50)]).unwrap().written, 1);
+        assert_eq!(s.append(&[line(2, 50)]).unwrap(), 1);
         assert_eq!(s.unusable, None);
         fs::remove_dir_all(&b).unwrap();
     }
