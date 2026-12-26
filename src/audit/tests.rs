@@ -366,8 +366,8 @@ fn check_line(d: &Description, line: &str) -> Result<(), String> {
         .ok_or("no event type")?
         .to_owned();
     let (listed, _, entry) = d.events.get(&t).ok_or_else(|| format!("{t}: not described"))?;
-    for (k, want) in [("category", "category"), ("severity", "severity")] {
-        if l.get(&format!("neodesk.event.{k}")) != Some(&entry[want]) {
+    for k in ["category", "severity"] {
+        if l.get(&format!("neodesk.event.{k}")) != Some(&entry[k]) {
             return Err(format!("{t}: {k} is not the described one"));
         }
     }
