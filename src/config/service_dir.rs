@@ -295,7 +295,12 @@ mod secure {
                     if is_protected_dir(root) {
                         return Ok(());
                     }
-                    let aside = aside_path(root);
+                    let name = root
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let time = crate::get_time() / 1000;
+                    let aside = root.with_file_name(format!("{name}.untrusted-{time}"));
                     let message = format!(
                         "{} is open to other accounts than SYSTEM and Administrators; it moves to {} and the service starts a folder of its own",
                         root.display(),
@@ -304,12 +309,8 @@ mod secure {
                     note(log::Level::Warn, message.clone());
                     fs::rename(root, &aside)?;
                     // An administrator sees it in the Application log too
-                    let source = root
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default();
                     if !crate::platform::windows::write_application_event(
-                        &source, true, 1, &message,
+                        &name, true, 1, &message,
                     ) {
                         note(
                             log::Level::Error,
@@ -320,15 +321,6 @@ mod secure {
             }
         }
         Err(io::Error::other("another account keeps making the folder"))
-    }
-
-    fn aside_path(root: &Path) -> PathBuf {
-        let name = root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let time = crate::get_time() / 1000;
-        root.with_file_name(format!("{name}.untrusted-{time}"))
     }
 
     fn wide(path: &Path) -> Vec<u16> {
