@@ -29,7 +29,7 @@ mod service_dir;
 pub use permanent_password::{
     compute_permanent_password_h1, decode_permanent_password_h1_from_storage,
     decode_preset_password_h1_from_storage, is_permanent_password_long_enough,
-    local_permanent_password_storage_is_usable_for_auth, permanent_password_storage_from_h1,
+    local_permanent_password_storage_is_usable_for_auth,
     preset_permanent_password_storage_is_usable_for_auth, ENCRYPT_MAX_LEN,
     PERMANENT_PASSWORD_MIN_LEN,
 };
@@ -246,7 +246,6 @@ pub const UPSTREAM_REPO_URL: &str = "https://github.com/rustdesk/rustdesk";
 /// Source code for this NeoDesk client build (AGPL corresponding source).
 pub const FORK_REPO_URL: &str = "https://github.com/neodeskapp/neodesk-client";
 pub const LICENSE_SPDX: &str = "AGPL-3.0-only";
-pub const LICENSE_NAME: &str = "GNU Affero General Public License v3.0";
 
 lazy_static::lazy_static! {
     pub static ref HELPER_URL: HashMap<&'static str, &'static str> = HashMap::from([
@@ -760,15 +759,13 @@ impl Config2 {
             // a copy an older version stored stays as it is
             // (neodeskapp/neodesk#680)
             config.unlock_pin = stored.unlock_pin.clone();
+            // The file's secret options stay as they are (L442)
+            keep_secret_options(&mut config.options, &stored.options);
         } else {
             config.unlock_pin = keep_encrypted_storage_if_plaintext_unchanged(
                 &config.unlock_pin,
                 &stored.unlock_pin,
             );
-        }
-        if !Config::holds_secrets() || Config::secrets_in_memory() {
-            // The file's secret options stay as they are (L442)
-            keep_secret_options(&mut config.options, &stored.options);
         }
         if !Config::holds_secrets() && !Config::secrets_in_memory() {
             // A process that holds no secrets (the person's window) shares this
@@ -1726,13 +1723,6 @@ impl Config {
         service_dir::flush_notes();
     }
 
-    /// Writes the log lines of the config moves (the Windows service's, the
-    /// carry-over of a renamed app's config) that came before the logger
-    /// ran.
-    pub fn flush_config_notes() {
-        service_dir::flush_notes();
-    }
-
     /// Whether this process holds the device's secrets: its key pair, the
     /// stored permanent password and the secret options (the 2FA secret,
     /// [`SECRET_OPTIONS`]). True unless the client said otherwise with
@@ -2441,35 +2431,6 @@ impl Config {
         Self::clear_trusted_devices();
         config.store();
         Ok(true)
-    }
-
-    /// Sets the permanent password from its salted hash `h1` (SHA-256 of
-    /// the password and `salt`) and the salt, the way the NeoDesk server
-    /// hands over a password set in its console: the password itself never
-    /// reaches the device. It changes nothing when this process does not
-    /// hold the secrets or changing the permanent password is turned off,
-    /// and reports whether the password is now the stored one.
-    pub fn set_permanent_password_h1(h1: &[u8; 32], salt: &str) -> bool {
-        if !Self::holds_secrets() || Self::is_disable_change_permanent_password() {
-            return false;
-        }
-        let Some(storage) = permanent_password_storage_from_h1(h1, salt) else {
-            return false;
-        };
-        let mut config = CONFIG.write().unwrap();
-        match Self::apply_permanent_password_storage_for_sync(&mut config, &storage, salt) {
-            Ok(true) => {
-                // Raise the floor before storing, so a crash in between can't
-                // leave the new password counting the old trusts (#1298).
-                Self::clear_trusted_devices();
-                config.store();
-                drop(config);
-                true
-            }
-            // Already this password with this salt
-            Ok(false) => true,
-            Err(_) => false,
-        }
     }
 
     fn apply_permanent_password_storage_for_sync(
@@ -4208,12 +4169,7 @@ pub fn is_permanent_incoming_only() -> bool {
 
 #[inline]
 pub fn is_remote_connection_mode_controlled() -> bool {
-    !is_permanent_incoming_only()
-        && HARD_SETTINGS
-            .read()
-            .unwrap()
-            .get("remote-connection-mode")
-            .map_or(false, |x| x == "Y")
+    !is_permanent_incoming_only() && is_some_hard_opton("remote-connection-mode")
 }
 
 #[inline]
@@ -4397,12 +4353,6 @@ pub mod keys {
     pub const OPTION_BRANDING_EMAIL: &str = "branding-email";
     pub const OPTION_BRANDING_WEBSITE: &str = "branding-website";
     pub const OPTION_BRANDING_LOGO: &str = "branding-logo";
-    pub const OPTION_BRANDING_SOURCE: &str = "branding-source";
-    pub const OPTION_BRANDING_REVISION: &str = "branding-revision";
-    pub const OPTION_BRANDING_ACCENT_COLOR: &str = "branding-accent-color";
-    pub const OPTION_BRANDING_BACKGROUND_COLOR: &str = "branding-background-color";
-    pub const OPTION_BRANDING_LOGO_PATH: &str = "branding-logo-path";
-    pub const OPTION_BRANDING_SYNCED_API: &str = "branding-synced-api";
     pub const OPTION_ENABLE_ABR: &str = "enable-abr";
     pub const OPTION_ALLOW_REMOVE_WALLPAPER: &str = "allow-remove-wallpaper";
     pub const OPTION_ALLOW_ALWAYS_SOFTWARE_RENDER: &str = "allow-always-software-render";
@@ -4607,11 +4557,6 @@ pub mod keys {
         OPTION_BRANDING_EMAIL,
         OPTION_BRANDING_WEBSITE,
         OPTION_BRANDING_LOGO,
-        OPTION_BRANDING_SOURCE,
-        OPTION_BRANDING_REVISION,
-        OPTION_BRANDING_ACCENT_COLOR,
-        OPTION_BRANDING_LOGO_PATH,
-        OPTION_BRANDING_SYNCED_API,
         OPTION_ENABLE_UDP_PUNCH,
         OPTION_ENABLE_IPV6_PUNCH,
         OPTION_TOUCH_MODE,
@@ -4785,11 +4730,8 @@ pub(crate) mod tests {
         *TRUSTED_DEVICES.write().unwrap() = Default::default();
         let now = crate::get_time();
         let dev = |k: u8, id: &str, name: &str, time: i64| TrustedDevice {
-            key: Bytes::from(vec![k; 32]),
-            time,
-            id: id.into(),
             name: name.into(),
-            platform: "linux".into(),
+            ..trusted_test_device(k, id, time)
         };
 
         // A fresh v2 entry is found by its id and key; a v1 (no key), an
@@ -5355,6 +5297,7 @@ pub(crate) mod tests {
         assert_eq!(ids(), ["b"]);
     }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
+    use crate::audit::file::tests_dir;
 
     /// Held by every test that changes the process-wide config, also in
     /// other modules (websocket.rs): tests run in parallel.
@@ -5598,14 +5541,8 @@ pub(crate) mod tests {
     /// `confy` exactly like production does.
     #[test]
     fn test_local_config_persists_through_confy() {
-        let dir = std::env::temp_dir().join(format!(
-            "bd-localconfig-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = tests_dir("localconfig");
         let path = dir.join("_local.toml");
-        let _ = std::fs::remove_file(&path);
 
         let mut cfg = LocalConfig::default();
         cfg.remote_id = "123456789".to_owned();
@@ -5671,14 +5608,7 @@ pub(crate) mod tests {
     }
 
     fn local_config_test_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nd-localconfig-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("_local.toml")
+        tests_dir(name).join("_local.toml")
     }
 
     fn local_option(config: &LocalConfig, key: &str) -> Option<String> {
@@ -6962,12 +6892,7 @@ pub(crate) mod tests {
 
     impl PortableProfile {
         fn new(name: &str, config: &Config, config2: &Config2) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "neodesk-import-{name}-{}",
-                std::process::id()
-            ));
-            fs::remove_dir_all(&dir).ok();
-            fs::create_dir_all(&dir).unwrap();
+            let dir = tests_dir(name);
             let file = dir.join("NeoDesk Desktop.toml");
             let file2 = dir.join("NeoDesk Desktop2.toml");
             store_path(file.clone(), config).unwrap();
@@ -7155,44 +7080,6 @@ pub(crate) mod tests {
             "salt123"
         )
         .unwrap());
-    }
-
-    #[test]
-    fn test_permanent_password_from_h1_answers_the_password_login() {
-        let _guard = config_state_test_lock();
-        let salt = "server-made-salt";
-        let h1 = compute_permanent_password_h1("Console-Set-1", salt);
-        let storage = permanent_password_storage_from_h1(&h1, salt).unwrap();
-        let mut cfg = Config::default();
-        cfg.salt = "old-salt".to_owned();
-        assert!(Config::apply_permanent_password_storage_for_sync(&mut cfg, &storage, salt).unwrap());
-        assert_eq!(cfg.salt, salt);
-        // The stored hash is the one a viewer makes from the password and
-        // the salt the device hands out
-        assert_eq!(decode_permanent_password_h1_from_storage(&cfg.password), Some(h1));
-        assert!(local_permanent_password_storage_is_usable_for_auth(&cfg.password, &cfg.salt));
-        let other = compute_permanent_password_h1("Console-Set-2", salt);
-        assert_ne!(decode_permanent_password_h1_from_storage(&cfg.password), Some(other));
-    }
-
-    #[test]
-    fn test_permanent_password_from_h1_needs_a_salt() {
-        let h1 = compute_permanent_password_h1("Console-Set-1", "s");
-        assert!(permanent_password_storage_from_h1(&h1, "").is_none());
-        assert!(!Config::set_permanent_password_h1(&h1, ""));
-    }
-
-    #[test]
-    fn test_permanent_password_from_h1_needs_the_secrets() {
-        let h1 = compute_permanent_password_h1("Console-Set-1", "s");
-        // Not holding the secrets is process-wide: the other config tests
-        // wait until it is restored
-        let _lock = CONFIG_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let _guard = SecretsHolderGuard;
-        Config::set_holds_secrets(false);
-        assert!(!Config::set_permanent_password_h1(&h1, "s"));
     }
 
     #[test]
@@ -7587,9 +7474,7 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     fn a_new_settings_file_takes_the_owner_of_the_nearest_folder_that_exists() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("nd-owner-near-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tests_dir("owner-near");
         let meta = fs::metadata(&dir).unwrap();
         // The app's folder and the one above it don't exist yet
         let file = dir.join("Preferences/sk.neode.NeoDesk-Companion/NeoDesk Companion.toml");
@@ -7600,8 +7485,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(not(windows))]
     fn root_gives_the_folders_it_creates_to_the_person() {
-        let dir = std::env::temp_dir().join(format!("nd-owner-folders-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = tests_dir("owner-folders");
         fs::create_dir_all(dir.join("Preferences")).unwrap();
         let app = dir.join("Preferences/sk.neode.NeoDesk-Companion/sub");
         let given = std::cell::RefCell::new(Vec::new());
@@ -7632,8 +7516,7 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     fn giving_refuses_links_and_files_with_a_second_name() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("nd-owner-give-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = tests_dir("owner-give");
         fs::create_dir_all(dir.join("folder")).unwrap();
         let me = existing_owner(&dir).unwrap();
         let file = dir.join("file.toml");
@@ -7665,9 +7548,7 @@ pub(crate) mod tests {
             return;
         }
         let nobody = 65534;
-        let dir = std::env::temp_dir().join(format!("nd-owner-new-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tests_dir("owner-new");
         chown(&dir, Some(nobody), Some(nobody)).unwrap();
         // The person never ran the app: its folder is not there yet
         let folder = dir.join("sk.neode.NeoDesk-Companion");
@@ -7690,9 +7571,7 @@ pub(crate) mod tests {
             return;
         }
         let nobody = 65534;
-        let dir = std::env::temp_dir().join(format!("nd-owner-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tests_dir("owner");
         chown(&dir, Some(nobody), Some(nobody)).unwrap();
         let file = dir.join("NeoDesk Desktop2.toml");
         fs::write(&file, "serial = 0\n").unwrap();

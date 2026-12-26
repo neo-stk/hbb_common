@@ -96,10 +96,12 @@ impl Pipeline {
         let (tx, rx) = sync_channel(capacity.max(1));
         let counts = Arc::new(Counts::default());
         let shared = counts.clone();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("device-audit".to_owned())
             .spawn(move || run(rx, deliver, shared, retry_every))
-            .ok();
+        {
+            log::error!("device audit: no writer thread, nothing is written: {}", err);
+        }
         Self { tx, counts }
     }
 
@@ -114,11 +116,6 @@ impl Pipeline {
                 false
             }
         }
-    }
-
-    /// Records lost and not yet reported in a delivered line.
-    pub fn dropped(&self) -> u64 {
-        self.counts.lost.load(Ordering::SeqCst) - self.counts.reported.load(Ordering::SeqCst)
     }
 
     /// Waits up to `timeout` for everything queued so far to be handed to
@@ -297,6 +294,11 @@ mod tests {
         }
     }
 
+    /// Records lost and not yet reported in a delivered line.
+    fn dropped(p: &Pipeline) -> u64 {
+        p.counts.lost.load(Ordering::SeqCst) - p.counts.reported.load(Ordering::SeqCst)
+    }
+
     #[test]
     fn the_lost_count_outlives_the_process() {
         let probe = Probe::default();
@@ -330,7 +332,7 @@ mod tests {
         // The same count, no further loss
         probe.refusing_to_keep.store(false, Ordering::SeqCst);
         assert!(p.flush(Duration::from_secs(5)));
-        assert_eq!(p.dropped(), 1);
+        assert_eq!(dropped(&p), 1);
         assert_eq!(*probe.kept.lock().unwrap(), 1);
     }
 
@@ -354,7 +356,7 @@ mod tests {
             .recv_timeout(Duration::from_millis(500))
             .expect("submit must not wait for the Deliver");
         assert_eq!(accepted, 3, "the queue holds three");
-        assert_eq!(p.dropped(), 16);
+        assert_eq!(dropped(&p), 16);
         drop(gate);
         assert!(p.flush(Duration::from_secs(5)));
         assert!(p.submit(rec(21)));
@@ -367,7 +369,7 @@ mod tests {
         assert_eq!(got[4].event, DeviceEvent::Dropped { count: 16 });
         assert_eq!(got[5].time_ms, 21);
         assert_eq!(got.len(), 6);
-        assert_eq!(p.dropped(), 0);
+        assert_eq!(dropped(&p), 0);
     }
 
     #[test]
@@ -399,12 +401,12 @@ mod tests {
             assert!(p.submit(rec(n)));
         }
         assert!(p.flush(Duration::from_secs(5)));
-        assert_eq!(p.dropped(), 4);
+        assert_eq!(dropped(&p), 4);
         assert!(probe.got.lock().unwrap().is_empty());
         // Still failing: the count is tried again and doesn't grow by its
         // own record
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(p.dropped(), 4);
+        assert_eq!(dropped(&p), 4);
         probe.failing.store(false, Ordering::SeqCst);
         // No new record needed: the thread retries the count on its own
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -414,6 +416,6 @@ mod tests {
         let got = probe.got.lock().unwrap().clone();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].event, DeviceEvent::Dropped { count: 4 });
-        assert_eq!(p.dropped(), 0);
+        assert_eq!(dropped(&p), 0);
     }
 }

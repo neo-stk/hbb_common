@@ -402,9 +402,7 @@ impl WebRTCStream {
         self.send_timeout = ms;
     }
 
-    /// Lowered before authorization so an unauthenticated peer cannot make us hold oversized
-    /// messages. This older WebRTC path uses a fixed read buffer; the bound is stored for API
-    /// parity with TCP/WebSocket (`Stream::set_max_packet_length`) and future receive checks.
+    /// WebRTC reads into a fixed buffer, so there is nothing to bound.
     #[inline]
     pub fn set_max_packet_length(&mut self, _n: usize) {}
 
@@ -545,9 +543,7 @@ mod tests {
         // ice-servers is a process-wide option, which config tests running
         // meanwhile replace: hold their lock, start from the defaults and
         // put the config file back that set_option writes
-        let _lock = crate::config::tests::CONFIG_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let _lock = crate::config::tests::config_state_test_lock();
         let _file2 = crate::config::tests::ConfigFileRestoreGuard::new(config::Config2::file());
         let _state2 = crate::config::tests::Config2StateGuard::new(config::Config2::default());
         assert_eq!(

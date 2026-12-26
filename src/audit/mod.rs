@@ -223,23 +223,23 @@ where
                     from.push(None);
                 }
             }
-            let done = w.append(&lines)?;
+            let written = w.append(&lines)?;
             if let Some((at, count, total)) = kept {
-                if at < done.written {
+                if at < written {
                     share.written(w.folder(), total, count);
                 }
             }
             // The marker follows what was written: "on" is the first line of
             // its batch, "off" the last
-            let switched = if wanted { done.written > 0 } else { done.written == lines.len() };
+            let switched = if wanted { written > 0 } else { written == lines.len() };
             if wanted != recorded && switched {
                 w.folder().write_state(SWITCH_NAME, if wanted { b"on" } else { b"off" })?;
             }
             // Records up to the last whole line are handled
-            let handled = if done.written == lines.len() {
+            let handled = if written == lines.len() {
                 records.len()
             } else {
-                from[..done.written].iter().rev().find_map(|n| *n).map_or(0, |n| n + 1)
+                from[..written].iter().rev().find_map(|n| *n).map_or(0, |n| n + 1)
             };
             Ok(Delivered { handled, lost })
         })
@@ -292,11 +292,7 @@ where
 }
 
 fn read_count(folder: &Folder, name: &str) -> std::io::Result<u64> {
-    Ok(folder
-        .read_state(name)?
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0))
+    Ok(folder.read_number(name)?.unwrap_or(0))
 }
 
 fn write_count(folder: &Folder, name: &str, count: u64) -> std::io::Result<()> {

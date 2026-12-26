@@ -570,7 +570,7 @@ mod proxy_tests;
 mod tests {
     use super::*;
     use crate::config::tests::{
-        Config2StateGuard, ConfigFileRestoreGuard, ConfigStateTestGuard, CONFIG_STATE_TEST_LOCK,
+        config_state_test_lock, Config2StateGuard, ConfigFileRestoreGuard, ConfigStateTestGuard,
     };
     use crate::config::{keys, Config, Config2};
     use tungstenite::protocol::Role;
@@ -672,9 +672,7 @@ mod tests {
     fn test_check_ws() {
         // The options are process-wide and config tests running meanwhile
         // replace them: hold their lock
-        let _lock = CONFIG_STATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let _lock = config_state_test_lock();
         // set_option stores the options: the file is put back afterwards
         let _file2 = ConfigFileRestoreGuard::new(Config2::file());
         // Start from the defaults, whatever the process had loaded

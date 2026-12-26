@@ -1339,16 +1339,8 @@ pub fn new_error<T: std::string::ToString>(id: i32, err: T, file_num: i32) -> Me
 
 #[inline]
 pub fn new_skip_error(id: i32, err: String, file_num: i32) -> Message {
-    let mut resp = FileResponse::new();
-    resp.set_error(FileTransferError {
-        id,
-        error: err,
-        file_num,
-        skipped: true,
-        ..Default::default()
-    });
-    let mut msg_out = Message::new();
-    msg_out.set_file_response(resp);
+    let mut msg_out = new_error(id, err, file_num);
+    msg_out.mut_file_response().mut_error().skipped = true;
     msg_out
 }
 

@@ -509,6 +509,7 @@ impl Encrypt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hybrid::tests::unhex;
     use std::convert::TryInto;
 
     #[tokio::test]
@@ -687,14 +688,6 @@ mod tests {
     // the copies are identical. Same key material in, same frames out, both directions.
     fn vectors() -> serde_json::Value {
         serde_json::from_str(include_str!("testdata/kx_vectors.json")).unwrap()
-    }
-
-    fn unhex(v: &serde_json::Value) -> Vec<u8> {
-        let s = v.as_str().unwrap();
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
     }
 
     fn key_of(v: &serde_json::Value) -> Key {
