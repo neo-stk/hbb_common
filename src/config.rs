@@ -5315,6 +5315,7 @@ pub(crate) mod tests {
         assert_eq!(ids(), ["b"]);
     }
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
+    use crate::audit::file::tests_dir;
 
     /// Held by every test that changes the process-wide config, also in
     /// other modules (websocket.rs): tests run in parallel.
@@ -5558,14 +5559,8 @@ pub(crate) mod tests {
     /// `confy` exactly like production does.
     #[test]
     fn test_local_config_persists_through_confy() {
-        let dir = std::env::temp_dir().join(format!(
-            "bd-localconfig-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = tests_dir("localconfig");
         let path = dir.join("_local.toml");
-        let _ = std::fs::remove_file(&path);
 
         let mut cfg = LocalConfig::default();
         cfg.remote_id = "123456789".to_owned();
@@ -5631,14 +5626,7 @@ pub(crate) mod tests {
     }
 
     fn local_config_test_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "nd-localconfig-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("_local.toml")
+        tests_dir(name).join("_local.toml")
     }
 
     fn local_option(config: &LocalConfig, key: &str) -> Option<String> {
@@ -6922,12 +6910,7 @@ pub(crate) mod tests {
 
     impl PortableProfile {
         fn new(name: &str, config: &Config, config2: &Config2) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "neodesk-import-{name}-{}",
-                std::process::id()
-            ));
-            fs::remove_dir_all(&dir).ok();
-            fs::create_dir_all(&dir).unwrap();
+            let dir = tests_dir(name);
             let file = dir.join("NeoDesk Desktop.toml");
             let file2 = dir.join("NeoDesk Desktop2.toml");
             store_path(file.clone(), config).unwrap();
@@ -7509,9 +7492,7 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     fn a_new_settings_file_takes_the_owner_of_the_nearest_folder_that_exists() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("nd-owner-near-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tests_dir("owner-near");
         let meta = fs::metadata(&dir).unwrap();
         // The app's folder and the one above it don't exist yet
         let file = dir.join("Preferences/sk.neode.NeoDesk-Companion/NeoDesk Companion.toml");
@@ -7522,8 +7503,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(not(windows))]
     fn root_gives_the_folders_it_creates_to_the_person() {
-        let dir = std::env::temp_dir().join(format!("nd-owner-folders-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = tests_dir("owner-folders");
         fs::create_dir_all(dir.join("Preferences")).unwrap();
         let app = dir.join("Preferences/sk.neode.NeoDesk-Companion/sub");
         let given = std::cell::RefCell::new(Vec::new());
@@ -7554,8 +7534,7 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     fn giving_refuses_links_and_files_with_a_second_name() {
         use std::os::unix::fs::MetadataExt;
-        let dir = std::env::temp_dir().join(format!("nd-owner-give-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = tests_dir("owner-give");
         fs::create_dir_all(dir.join("folder")).unwrap();
         let me = existing_owner(&dir).unwrap();
         let file = dir.join("file.toml");
@@ -7587,9 +7566,7 @@ pub(crate) mod tests {
             return;
         }
         let nobody = 65534;
-        let dir = std::env::temp_dir().join(format!("nd-owner-new-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tests_dir("owner-new");
         chown(&dir, Some(nobody), Some(nobody)).unwrap();
         // The person never ran the app: its folder is not there yet
         let folder = dir.join("sk.neode.NeoDesk-Companion");
@@ -7612,9 +7589,7 @@ pub(crate) mod tests {
             return;
         }
         let nobody = 65534;
-        let dir = std::env::temp_dir().join(format!("nd-owner-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tests_dir("owner");
         chown(&dir, Some(nobody), Some(nobody)).unwrap();
         let file = dir.join("NeoDesk Desktop2.toml");
         fs::write(&file, "serial = 0\n").unwrap();

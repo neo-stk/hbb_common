@@ -243,8 +243,7 @@ mod tests {
 
     impl Dirs {
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("nd_content_{name}_{}", std::process::id()));
-            std::fs::remove_dir_all(&root).ok();
+            let root = crate::audit::file::tests_dir(name);
             std::fs::create_dir_all(root.join("from")).unwrap();
             std::fs::create_dir_all(root.join("to")).unwrap();
             Self(root)

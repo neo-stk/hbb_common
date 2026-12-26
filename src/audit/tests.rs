@@ -225,7 +225,6 @@ const ID: &str = "0b9f3c1e-6d2a-4f7b-9c8e-1a2b3c4d5e6f";
 /// audit folder's path.
 pub(crate) fn test_sink(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let base = file::tests_dir(name);
-    std::fs::create_dir_all(&base).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -340,17 +340,10 @@ impl Drop for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::file::tests_dir;
 
     const OLD: &str = "NeoDesk Client";
     const NEW: &str = "NeoDesk Desktop";
-
-    fn temp_base(name: &str) -> PathBuf {
-        let base =
-            std::env::temp_dir().join(format!("neodesk-app-rename-{name}-{}", std::process::id()));
-        fs::remove_dir_all(&base).ok();
-        fs::create_dir_all(&base).unwrap();
-        base
-    }
 
     /// An old app's config folder with ID and key, settings, peers and the
     /// other files named after the app.
@@ -387,7 +380,7 @@ mod tests {
 
     #[test]
     fn the_config_of_the_old_name_comes_over_whole() {
-        let base = temp_base("whole");
+        let base = tests_dir("whole");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
 
@@ -420,7 +413,7 @@ mod tests {
 
     #[test]
     fn a_second_run_changes_nothing() {
-        let base = temp_base("twice");
+        let base = tests_dir("twice");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         assert!(carry_over(&old, &new, OLD, NEW).unwrap());
@@ -446,7 +439,7 @@ mod tests {
     fn an_old_config_changed_after_the_new_one_comes_over_again() {
         // A NeoDesk Desktop that was removed left its folder; NeoDesk Client
         // ran since and changed a setting (B's exe update run, 04:00)
-        let base = temp_base("newer-old");
+        let base = tests_dir("newer-old");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         fs::create_dir_all(&new).unwrap();
@@ -475,7 +468,7 @@ mod tests {
 
     #[test]
     fn a_config_of_the_new_name_wins() {
-        let base = temp_base("both");
+        let base = tests_dir("both");
         let old = old_config(&base);
         for file in ["", "2"] {
             age(&old.join(format!("{OLD}{file}.toml")), 3600);
@@ -502,7 +495,7 @@ mod tests {
 
     #[test]
     fn nothing_to_carry_without_an_old_config() {
-        let base = temp_base("fresh");
+        let base = tests_dir("fresh");
         let new = base.join(NEW).join("config");
         assert!(!carry_over(&base.join(OLD).join("config"), &new, OLD, NEW).unwrap());
         assert!(!new.exists());
@@ -517,7 +510,7 @@ mod tests {
 
     #[test]
     fn a_folder_of_the_new_name_without_config_takes_the_old_one() {
-        let base = temp_base("empty-new");
+        let base = tests_dir("empty-new");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         fs::create_dir_all(new.join("peers")).unwrap();
@@ -539,7 +532,7 @@ mod tests {
 
     #[test]
     fn a_folder_the_old_config_cant_go_into_whole_stays_as_it_was() {
-        let base = temp_base("merge-fails");
+        let base = tests_dir("merge-fails");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         fs::create_dir_all(new.join("peers")).unwrap();
@@ -564,7 +557,7 @@ mod tests {
 
     #[test]
     fn what_a_failed_merge_left_aside_is_not_lost() {
-        let base = temp_base("left-aside");
+        let base = tests_dir("left-aside");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         let left = base.join(NEW).join(".config.replaced");
@@ -591,7 +584,7 @@ mod tests {
 
     #[test]
     fn a_copy_that_fails_halfway_leaves_no_config() {
-        let base = temp_base("halfway");
+        let base = tests_dir("halfway");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         let copy = |from: &Path, to: &Path| {
@@ -612,7 +605,7 @@ mod tests {
 
     #[test]
     fn processes_that_start_together_carry_over_once() {
-        let base = temp_base("together");
+        let base = tests_dir("together");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
@@ -647,7 +640,7 @@ mod tests {
     #[test]
     fn a_lock_a_crash_left_behind_does_not_block() {
         for folder in [false, true] {
-            let base = temp_base("left-lock");
+            let base = tests_dir("left-lock");
             let old = old_config(&base);
             let new = base.join(NEW).join("config");
             let lock = base.join(NEW).join(".config.carry.lock");
@@ -667,7 +660,7 @@ mod tests {
 
     #[test]
     fn a_copy_that_fails_once_is_made_again() {
-        let base = temp_base("once");
+        let base = tests_dir("once");
         let old = old_config(&base);
         let new = base.join(NEW).join("config");
         let failed = std::cell::Cell::new(false);

@@ -476,14 +476,7 @@ mod secure {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp_root(name: &str) -> PathBuf {
-        let root =
-            std::env::temp_dir().join(format!("neodesk-service-dir-{name}-{}", std::process::id()));
-        fs::remove_dir_all(&root).ok();
-        fs::create_dir_all(&root).unwrap();
-        root
-    }
+    use crate::audit::file::tests_dir;
 
     #[test]
     fn only_the_config_folder_of_localsystem_s_profile_is_the_service_s() {
@@ -500,7 +493,7 @@ mod tests {
 
     #[test]
     fn the_config_moves_once_with_everything_in_it() {
-        let base = temp_root("move");
+        let base = tests_dir("move");
         let old = base.join("old").join("config");
         fs::create_dir_all(old.join("peers")).unwrap();
         fs::write(old.join("NeoDesk Client.toml"), b"enc_id = 'x'").unwrap();
@@ -541,7 +534,7 @@ mod tests {
 
     #[test]
     fn a_fresh_install_gets_an_empty_config_folder() {
-        let base = temp_root("fresh");
+        let base = tests_dir("fresh");
         let root = base.join("root");
         fs::create_dir_all(&root).unwrap();
         let dir = move_config(&base.join("missing"), &root).unwrap();
@@ -552,7 +545,7 @@ mod tests {
 
     #[test]
     fn an_unfinished_move_leaves_the_config_where_it_was() {
-        let base = temp_root("unfinished");
+        let base = tests_dir("unfinished");
         let old = base.join("old");
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("NeoDesk Client.toml"), b"enc_id = 'x'").unwrap();
@@ -580,7 +573,7 @@ mod tests {
 
     #[test]
     fn a_copy_that_fails_halfway_leaves_the_config_where_it_was() {
-        let base = temp_root("halfway");
+        let base = tests_dir("halfway");
         let old = base.join("old");
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("NeoDesk Client.toml"), b"enc_id = 'x'").unwrap();
@@ -618,7 +611,7 @@ mod tests {
         const NEW: &'static str = "NeoDesk Desktop";
 
         fn new(name: &str) -> Self {
-            let base = temp_root(name);
+            let base = tests_dir(name);
             let program_data = base.join("ProgramData");
             let roaming = base.join("LocalService").join("Roaming");
             fs::create_dir_all(program_data.join(Self::NEW)).unwrap();
@@ -726,7 +719,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn links_in_the_old_folder_are_not_followed() {
-        let base = temp_root("links");
+        let base = tests_dir("links");
         let old = base.join("old");
         fs::create_dir_all(&old).unwrap();
         let outside = base.join("outside");
