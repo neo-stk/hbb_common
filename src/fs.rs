@@ -446,6 +446,9 @@ pub struct TransferJob {
     /// opened is left out and the job goes on.
     #[serde(skip)]
     pub skip_unreadable: bool,
+    /// Why the first file that couldn't take its name failed.
+    #[serde(skip)]
+    save_error: std::sync::OnceLock<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -736,17 +739,27 @@ impl TransferJob {
         }
     }
 
-    /// Puts the received file in its place.
+    /// Puts the received file in its place. [`Self::job_error`] says when that
+    /// failed.
     pub fn modify_time(&self) {
-        if let Err(err) = self.finish_upload_file() {
+        if let Err(err) = self.save_received_file() {
             log::error!("{err}");
+            self.save_error.set(err.to_string()).ok();
         }
     }
 
-    /// Puts the received file in its place and says when that failed, so the
-    /// other computer isn't told that a file arrived which still has its
-    /// temporary name.
+    /// Puts the last received file in its place and says when that failed for
+    /// it or an earlier file of the job, so the other computer isn't told that
+    /// a file arrived which didn't.
     pub fn finish_upload_file(&self) -> ResultType<()> {
+        self.modify_time();
+        match self.save_error.get() {
+            Some(err) => bail!("{err}"),
+            None => Ok(()),
+        }
+    }
+
+    fn save_received_file(&self) -> ResultType<()> {
         if self.r#type == JobType::Printer {
             return Ok(());
         }
@@ -1193,7 +1206,7 @@ impl TransferJob {
         if self.job_skipped() {
             return Some("skipped".to_string());
         }
-        None
+        self.save_error.get().cloned()
     }
 
     pub fn set_file_skipped(&mut self) -> bool {
@@ -1973,6 +1986,33 @@ mod tests {
             dir.join("locked").is_dir() && dir.join("locked").join("keep").exists(),
             "the target stays as it was"
         );
+    }
+
+    /// The person hears of a file that couldn't take its name, also when the
+    /// files after it arrived.
+    #[tokio::test]
+    async fn a_file_that_cant_take_its_name_is_the_error_of_the_job() {
+        let dir = TestTempDir::new("nd_save_error");
+        std::fs::create_dir_all(dir.join("taken")).unwrap();
+        let mut job = new_write_job(1, dir.path.clone(), "taken")
+            .unwrap()
+            .with_files(["taken", "after"].map(new_file_entry).to_vec())
+            .unwrap();
+        for file_num in 0..2 {
+            job.write(FileTransferBlock {
+                id: 1,
+                file_num,
+                data: b"theirs".to_vec().into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        job.modify_time();
+        assert_eq!(std::fs::read_to_string(dir.join("after")).unwrap(), "theirs");
+        let err = job.job_error().expect("the job failed for one file");
+        assert!(err.contains("taken"), "{}", err);
+        assert!(job.finish_upload_file().is_err());
     }
 
     fn assert_err_contains(err: anyhow::Error, expected: &str) {

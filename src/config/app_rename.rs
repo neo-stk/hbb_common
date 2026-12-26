@@ -18,6 +18,7 @@
 //!   start together (window, tray, server, service) wait for each other.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -120,54 +121,141 @@ pub(super) fn carry_over_with(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let _lock = Lock::take(&parent.join(format!(".{base}.carry.lock")))?;
-    // Another process carried it over while this one waited
-    if !takes_old_config(old_dir, new_dir, old_name, new_name) {
-        return Ok(false);
-    }
+    let lock_path = parent.join(format!(".{base}.carry.lock"));
+    let _lock = Lock::take(&lock_path)?;
     let staging = parent.join(format!(".{base}.carrying"));
+    let mut tries = 1;
+    let done = loop {
+        // Another process may have carried it over while this one waited
+        if !takes_old_config(old_dir, new_dir, old_name, new_name) {
+            break Ok(false);
+        }
+        match carry_over_locked(old_dir, new_dir, &staging, old_name, new_name, copy) {
+            // Without its config the app makes a new ID, which then stays:
+            // a file another program holds open for a moment is tried again
+            Err(_) if tries < COPY_TRIES => {
+                tries += 1;
+                std::thread::sleep(COPY_WAIT);
+            }
+            done => break done.map(|_| true),
+        }
+    };
+    if done.is_ok() {
+        // No process that still waits for it copies anything now
+        fs::remove_file(&lock_path).ok();
+    }
+    done
+}
+
+/// How often a copy that fails is made before the app goes on without it.
+const COPY_TRIES: usize = 5;
+const COPY_WAIT: Duration = Duration::from_millis(200);
+
+/// Copies the old config to `staging` and puts it in the place of `new_dir`.
+fn carry_over_locked(
+    old_dir: &Path,
+    new_dir: &Path,
+    staging: &Path,
+    old_name: &str,
+    new_name: &str,
+    copy: &CopyFile,
+) -> io::Result<()> {
     if staging.exists() {
         // A copy a crash left behind
-        fs::remove_dir_all(&staging)?;
+        fs::remove_dir_all(staging)?;
     }
-    if let Err(err) = copy_renamed(old_dir, &staging, old_name, new_name, copy) {
-        fs::remove_dir_all(&staging).ok();
-        return Err(err);
-    }
-    let done = if new_dir.exists() {
-        merge(&staging, new_dir, new_name)
-    } else {
-        fs::rename(&staging, new_dir)
-    };
+    let done = copy_renamed(old_dir, staging, old_name, new_name, copy).and_then(|_| {
+        if new_dir.exists() {
+            merge(staging, new_dir, new_name)
+        } else {
+            fs::rename(staging, new_dir)
+        }
+    });
     if done.is_err() {
-        fs::remove_dir_all(&staging).ok();
+        fs::remove_dir_all(staging).ok();
     }
-    done.map(|_| true)
+    done
 }
 
 /// Moves what `staging` holds into the folder `new_dir`, which exists
 /// without a config or with an older one, in place of what it has; the
-/// config file goes last.
+/// config file goes last. When a step fails, `new_dir` gets back what it had.
 fn merge(staging: &Path, new_dir: &Path, new_name: &str) -> io::Result<()> {
+    let replaced = staging.with_extension("replaced");
+    match fs::symlink_metadata(&replaced) {
+        Ok(meta) if meta.is_dir() => put_back(&replaced, new_dir)?,
+        // Never through a link
+        Ok(_) => fs::remove_dir_all(&replaced)?,
+        Err(_) => {}
+    }
+    if !replaced.exists() {
+        fs::create_dir(&replaced)?;
+    }
+    let mut moved = Vec::new();
+    let done = move_in(staging, new_dir, &replaced, new_name, &mut moved);
+    if done.is_ok() {
+        fs::remove_dir_all(staging).ok();
+        fs::remove_dir_all(&replaced).ok();
+    } else {
+        for (name, aside) in &moved {
+            let target = new_dir.join(name);
+            fs::rename(&target, staging.join(name)).ok();
+            fs::rename(aside, &target).ok();
+        }
+        // Stays when something in it couldn't go back
+        fs::remove_dir(&replaced).ok();
+    }
+    done
+}
+
+/// Moves what a failed merge had to leave in `replaced` back to `new_dir`. It
+/// can be the only copy: what `new_dir` has under the same name leaves it there.
+fn put_back(replaced: &Path, new_dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(replaced)? {
+        let entry = entry?;
+        let target = new_dir.join(entry.file_name());
+        if fs::symlink_metadata(&target).is_err() {
+            fs::rename(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// A path for `name` in `replaced` that nothing has yet.
+fn free_path(replaced: &Path, name: &OsStr) -> PathBuf {
+    let mut path = replaced.join(name);
+    let mut n = 1;
+    while fs::symlink_metadata(&path).is_ok() {
+        path = replaced.join(format!("{}.{n}", name.to_string_lossy()));
+        n += 1;
+    }
+    path
+}
+
+/// The moves of [`merge`]: what `new_dir` had goes to `replaced`, and the
+/// names it touched to `moved`, each with its path in `replaced`.
+fn move_in(
+    staging: &Path,
+    new_dir: &Path,
+    replaced: &Path,
+    new_name: &str,
+    moved: &mut Vec<(OsString, PathBuf)>,
+) -> io::Result<()> {
     let config = format!("{new_name}.toml");
     for entry in fs::read_dir(staging)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy() == config {
+        let name = entry?.file_name();
+        if name.to_string_lossy() == config {
             continue;
         }
-        let target = new_dir.join(entry.file_name());
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if meta.is_dir() {
-                fs::remove_dir_all(&target)?;
-            } else {
-                fs::remove_file(&target)?;
-            }
+        let target = new_dir.join(&name);
+        let aside = free_path(replaced, &name);
+        if fs::symlink_metadata(&target).is_ok() {
+            fs::rename(&target, &aside)?;
         }
-        fs::rename(entry.path(), &target)?;
+        moved.push((name.clone(), aside));
+        fs::rename(staging.join(&name), &target)?;
     }
-    fs::rename(staging.join(&config), new_dir.join(&config))?;
-    fs::remove_dir_all(staging).ok();
-    Ok(())
+    fs::rename(staging.join(&config), new_dir.join(&config))
 }
 
 /// Copies `from` to the new folder `to`, the files at its top named for the
@@ -213,33 +301,35 @@ pub(super) fn copy_tree(from: &Path, to: &Path, copy: &CopyFile) -> io::Result<(
     Ok(())
 }
 
-/// A folder only one process at a time can make: the lock of a carry-over.
-/// A lock older than [`Lock::STALE`] is one a crash left behind, and so is
-/// one from that far ahead: the clock was set back since.
-struct Lock(PathBuf);
+/// A file only one process at a time can lock: the lock of a carry-over. The
+/// system lets go of it when its process ends, also in a crash.
+struct Lock(fs::File);
 
 impl Lock {
-    const STALE: Duration = Duration::from_secs(60);
     const WAIT: Duration = Duration::from_millis(100);
     const TRIES: usize = 300;
 
     fn take(path: &Path) -> io::Result<Self> {
+        // The lock of an earlier version is a folder, which a crash leaves behind
+        fs::remove_dir(path).ok();
+        let mut open = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            // As root in a person's folder: never through a link of theirs
+            use std::os::unix::fs::OpenOptionsExt;
+            open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = open
+            .write(true)
+            .create(true)
+            .open(path)
+            // One that root left in the person's folder
+            .or_else(|_| open.read(true).write(false).create(false).open(path))?;
         for _ in 0..Self::TRIES {
-            match fs::create_dir(path) {
-                Ok(()) => return Ok(Self(path.to_owned())),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    let stale = fs::metadata(path)
-                        .and_then(|meta| meta.modified())
-                        .ok()
-                        .map(|time| time.elapsed().unwrap_or_else(|ahead| ahead.duration()))
-                        .map_or(false, |age| age > Self::STALE);
-                    if stale {
-                        fs::remove_dir(path).ok();
-                    } else {
-                        std::thread::sleep(Self::WAIT);
-                    }
-                }
-                Err(err) => return Err(err),
+            match file.try_lock() {
+                // A disk without locks doesn't keep the app from its config
+                Ok(()) | Err(fs::TryLockError::Error(_)) => return Ok(Self(file)),
+                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Self::WAIT),
             }
         }
         Err(io::Error::new(
@@ -251,7 +341,7 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        fs::remove_dir(&self.0).ok();
+        self.0.unlock().ok();
     }
 }
 
@@ -460,6 +550,58 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_the_old_config_cant_go_into_whole_stays_as_it_was() {
+        let base = temp_base("merge-fails");
+        let old = old_config(&base);
+        let new = base.join(NEW).join("config");
+        fs::create_dir_all(new.join("peers")).unwrap();
+        fs::write(new.join("peers").join("mine.toml"), b"mine").unwrap();
+        fs::write(new.join(format!("{NEW}2.toml")), b"written before").unwrap();
+        // The config file, which goes last, can't take the place of a folder
+        fs::create_dir(new.join(format!("{NEW}.toml"))).unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).is_err());
+        assert_eq!(
+            fs::read(new.join(format!("{NEW}2.toml"))).unwrap(),
+            b"written before"
+        );
+        assert_eq!(fs::read(new.join("peers").join("mine.toml")).unwrap(), b"mine");
+        assert!(!new.join(format!("{NEW}_local.toml")).exists());
+        assert!(!base.join(NEW).join(".config.replaced").exists());
+        // The next start carries it over
+        fs::remove_dir(new.join(format!("{NEW}.toml"))).unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).unwrap());
+        assert!(!base.join(NEW).join(".config.replaced").exists());
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn what_a_failed_merge_left_aside_is_not_lost() {
+        let base = temp_base("left-aside");
+        let old = old_config(&base);
+        let new = base.join(NEW).join("config");
+        let left = base.join(NEW).join(".config.replaced");
+        fs::create_dir_all(left.join("peers")).unwrap();
+        fs::write(left.join("peers").join("mine.toml"), b"mine").unwrap();
+        fs::write(left.join(format!("{NEW}2.toml")), b"mine").unwrap();
+        // The config file, which goes last, can't take the place of a folder
+        fs::create_dir_all(new.join(format!("{NEW}.toml"))).unwrap();
+        fs::write(new.join(format!("{NEW}2.toml")), b"written since").unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).is_err());
+        assert_eq!(fs::read(new.join("peers").join("mine.toml")).unwrap(), b"mine");
+        // Both have settings: both stay
+        assert_eq!(fs::read(left.join(format!("{NEW}2.toml"))).unwrap(), b"mine");
+        assert_eq!(
+            fs::read(new.join(format!("{NEW}2.toml"))).unwrap(),
+            b"written since"
+        );
+        // Gone once the old config is in
+        fs::remove_dir(new.join(format!("{NEW}.toml"))).unwrap();
+        assert!(carry_over(&old, &new, OLD, NEW).unwrap());
+        assert!(!left.exists());
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn a_copy_that_fails_halfway_leaves_no_config() {
         let base = temp_base("halfway");
         let old = old_config(&base);
@@ -516,20 +658,41 @@ mod tests {
 
     #[test]
     fn a_lock_a_crash_left_behind_does_not_block() {
-        let now = std::time::SystemTime::now();
-        let age = Duration::from_secs(600);
-        // The second one is from before the clock was set back
-        for made in [now - age, now + age] {
-            let base = temp_base("stale-lock");
+        for folder in [false, true] {
+            let base = temp_base("left-lock");
             let old = old_config(&base);
             let new = base.join(NEW).join("config");
             let lock = base.join(NEW).join(".config.carry.lock");
-            fs::create_dir_all(&lock).unwrap();
-            filetime::set_file_mtime(&lock, filetime::FileTime::from_system_time(made)).unwrap();
+            fs::create_dir_all(base.join(NEW)).unwrap();
+            if folder {
+                fs::create_dir(&lock).unwrap();
+            } else {
+                fs::write(&lock, b"").unwrap();
+            }
+            let start = std::time::Instant::now();
             assert!(carry_over(&old, &new, OLD, NEW).unwrap());
+            assert!(start.elapsed() < Duration::from_secs(10));
             assert!(!lock.exists());
             fs::remove_dir_all(&base).ok();
         }
+    }
+
+    #[test]
+    fn a_copy_that_fails_once_is_made_again() {
+        let base = temp_base("once");
+        let old = old_config(&base);
+        let new = base.join(NEW).join("config");
+        let failed = std::cell::Cell::new(false);
+        let copy = move |from: &Path, to: &Path| {
+            if failed.replace(true) {
+                fs::copy(from, to).map(|_| ())
+            } else {
+                Err(io::Error::new(io::ErrorKind::Other, "in use"))
+            }
+        };
+        assert!(carry_over_with(&old, &new, OLD, NEW, &copy).unwrap());
+        assert!(has_config(&new, NEW));
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]

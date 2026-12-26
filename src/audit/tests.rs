@@ -911,6 +911,23 @@ fn the_writer_orders_the_switch_on_first_and_off_last() {
 }
 
 #[test]
+fn a_first_batch_written_in_part_has_one_on_line() {
+    let (base, dir) = test_sink("switch-part");
+    // Room for the "on" line and one event
+    let probe = canonical(&DeviceEvent::ServiceStarted, false).len() as u64;
+    let sink = sink_at(&base, &dir).with_limits(3 * probe, 3 * probe, std::time::Duration::ZERO);
+    let mut w = FileDeliver::new(sink, || ctx(false), || true);
+    let started = record(&DeviceEvent::ServiceStarted);
+    let d = w.deliver(&[started.clone(), started.clone(), started.clone()]).unwrap();
+    assert!(d.handled < 3, "the batch fits whole");
+    let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
+    w.deliver(&[started]).unwrap();
+    let on = types_in(&dir).iter().filter(|t| *t == "client.audit_changed").count();
+    assert_eq!(on, 1);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
 fn the_writer_keeps_the_lost_count_in_the_folder() {
     let (base, dir) = test_sink("lost");
     let mut w = FileDeliver::new(sink_at(&base, &dir), || ctx(false), || true);
