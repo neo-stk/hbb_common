@@ -4748,11 +4748,8 @@ pub(crate) mod tests {
         *TRUSTED_DEVICES.write().unwrap() = Default::default();
         let now = crate::get_time();
         let dev = |k: u8, id: &str, name: &str, time: i64| TrustedDevice {
-            key: Bytes::from(vec![k; 32]),
-            time,
-            id: id.into(),
             name: name.into(),
-            platform: "linux".into(),
+            ..trusted_test_device(k, id, time)
         };
 
         // A fresh v2 entry is found by its id and key; a v1 (no key), an
