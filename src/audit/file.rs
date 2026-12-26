@@ -701,11 +701,7 @@ pub(crate) mod unix {
             let name = cstr(path.file_name().ok_or_else(|| io::Error::other("no folder name"))?.as_bytes())?;
             check_chain(parent_path, base)?;
             let p = cstr(parent_path.as_os_str().as_bytes())?;
-            let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let parent = unsafe { OwnedFd::from_raw_fd(fd) };
+            let parent = open_dir_at(libc::AT_FDCWD, &p)?;
             if let Err(reason) = component_ok(&fstat(parent.as_raw_fd())?) {
                 return Err(unavailable(format!("{}:{}", reason, parent_path.display())));
             }
