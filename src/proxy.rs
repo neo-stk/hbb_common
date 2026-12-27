@@ -35,7 +35,7 @@ pub enum ProxyError {
     MaximumResponseHeaderLengthExceeded(usize),
     #[error("The end of file is reached")]
     EndOfFile,
-    #[error("The url is error: {0}")]
+    #[error("The proxy address can't be used: {0}")]
     UrlBadScheme(String),
     #[error("The url parse error: {0}")]
     UrlParseScheme(#[from] url::ParseError),
@@ -67,7 +67,8 @@ impl IntoUrl for Url {
         if self.has_host() {
             Ok(self)
         } else {
-            Err(ProxyError::UrlBadScheme(self.to_string()))
+            // Never the value: it can hold a user name and password.
+            Err(ProxyError::UrlBadScheme("it has no host".to_string()))
         }
     }
 
@@ -198,6 +199,13 @@ impl ProxyScheme {
     fn parse(url: Url) -> Result<Self, ProxyError> {
         use url::Position;
 
+        // A user name and password belong before the host. When an "@" lands
+        // after the port, the value was misread (e.g. "anna:12/hidden@host"
+        // taken as host "anna"); reject it, and put none of it in the error.
+        if url[Position::AfterPort..].contains('@') {
+            return Err(ProxyError::UrlBadScheme("it is not a valid address".to_string()));
+        }
+
         // Resolve URL to a host and port
         let to_addr = || {
             let addrs = url.socket_addrs(|| match url.scheme() {
@@ -214,7 +222,11 @@ impl ProxyScheme {
             "http" => Self::http(&url[Position::BeforeHost..Position::AfterPort])?,
             "https" => Self::https(&url[Position::BeforeHost..Position::AfterPort])?,
             "socks5" => Self::socks5(to_addr()?)?,
-            e => return Err(ProxyError::UrlBadScheme(e.to_string())),
+            _ => {
+                return Err(ProxyError::UrlBadScheme(
+                    "only http, https and socks5 proxies work".to_string(),
+                ))
+            }
         };
 
         if let Some(pwd) = url.password() {
@@ -286,16 +298,18 @@ impl<S: IntoUrl> IntoProxyScheme for S {
         let url = match self.as_str().into_url() {
             Ok(ok) => ok,
             Err(e) => {
-                match e {
-                    // If the string does not contain protocol headers, try to parse it using the socks5 protocol
-                    ProxyError::UrlParseScheme(_source) => {
-                        let try_this = format!("socks5://{}", self.as_str());
-                        try_this.into_url()?
-                    }
-                    _ => {
-                        return Err(e);
-                    }
+                // A value with no scheme is read as socks5. A bare IP:port fails
+                // to parse and a bare name:port parses with the name taken for the
+                // scheme, so it has no host; both get the socks5:// prefix here,
+                // instead of being dropped (which left the caller connecting
+                // directly without the proxy). A value that already carries a
+                // scheme keeps its error, so "socks5://" without a host does not
+                // turn into "socks5://socks5://".
+                if self.as_str().contains("://") {
+                    return Err(e);
                 }
+                let try_this = format!("socks5://{}", self.as_str());
+                try_this.into_url()?
             }
         };
         ProxyScheme::parse(url)
@@ -713,4 +727,79 @@ where
         }
         None => Err(ProxyError::NoHttpCode),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_host_and_port_is_read_as_socks5() {
+        // A bare IP:port has always been read as a socks5 proxy.
+        assert!(matches!(
+            "127.0.0.1:1080".into_proxy_scheme().unwrap(),
+            ProxyScheme::Socks5 { .. }
+        ));
+
+        // A bare name:port must be read the same way. Before the fix `url` took
+        // the name for the scheme, so the value was dropped and the connection
+        // went out directly without the proxy. (localhost resolves everywhere.)
+        assert!(matches!(
+            "localhost:1080".into_proxy_scheme().unwrap(),
+            ProxyScheme::Socks5 { .. }
+        ));
+    }
+
+    #[test]
+    fn bare_host_and_port_keeps_user_and_password() {
+        let scheme = "anna:hidden@localhost:1080".into_proxy_scheme().unwrap();
+        assert!(matches!(scheme, ProxyScheme::Socks5 { .. }));
+        let auth = scheme.maybe_auth().expect("auth");
+        assert_eq!(auth.username(), "anna");
+        assert_eq!(auth.password(), "hidden");
+    }
+
+    #[test]
+    fn explicit_schemes_still_parse() {
+        assert!(matches!(
+            "socks5://localhost:1080".into_proxy_scheme().unwrap(),
+            ProxyScheme::Socks5 { .. }
+        ));
+        assert!(matches!(
+            "http://localhost:8080".into_proxy_scheme().unwrap(),
+            ProxyScheme::Http { .. }
+        ));
+        assert!(matches!(
+            "https://localhost:8443".into_proxy_scheme().unwrap(),
+            ProxyScheme::Https { .. }
+        ));
+    }
+
+    #[test]
+    fn a_scheme_without_a_host_stays_an_error() {
+        // Must not turn into "socks5://socks5://".
+        assert!("socks5://".into_proxy_scheme().is_err());
+    }
+
+    #[test]
+    fn a_broken_proxy_keeps_its_user_and_password_out_of_the_error() {
+        for value in [
+            "http://anna:hidden@",
+            "socks5://anna:hidden@",
+            "anna:12/hidden@host",
+            "http://anna:12/hidden@host",
+            "socks5://anna:hi%64den@",
+            "ftp://anna:hidden@host:1080",
+        ] {
+            let err = value
+                .into_proxy_scheme()
+                .err()
+                .expect("a broken proxy")
+                .to_string();
+            assert!(
+                !err.contains("anna") && !err.contains("hidden"),
+                "{value}: {err}"
+            );
+        }
+    }
 }
