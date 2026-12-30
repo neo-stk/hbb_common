@@ -115,7 +115,7 @@ fn prepare(
     secure::make_root(root)?;
     let lock = lock(root)?;
     if let Some((old_name, old_root, old_app_dir)) = renamed_from {
-        match carry_renamed(root, old_dir, app_name, old_name, &old_root, &old_app_dir) {
+        match carry_protected(root, old_dir, app_name, old_name, &old_root, &old_app_dir) {
             Ok(true) => note(
                 log::Level::Info,
                 format!("The service took the config of {old_name}"),
@@ -132,6 +132,38 @@ fn prepare(
     // A process still waiting for the lock makes the file again
     fs::remove_file(root.join(MOVE_LOCK)).ok();
     moved
+}
+
+/// [`carry_renamed`] with `old_root` as the app made it, a folder of SYSTEM
+/// and Administrators, and without it otherwise. It stays open until its
+/// config is copied.
+#[cfg(windows)]
+fn carry_protected(
+    root: &Path,
+    old_dir: &Path,
+    app_name: &str,
+    old_name: &str,
+    old_root: &Path,
+    old_app_dir: &Path,
+) -> io::Result<bool> {
+    let held = match fs::symlink_metadata(old_root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        _ => match secure::hold_config(old_root) {
+            Ok(held) => Some(held),
+            Err(err) => {
+                secure::warn_administrators(
+                    app_name,
+                    format!(
+                        "The service does not take the config of {old_name} from {}: {err}",
+                        old_root.display()
+                    ),
+                );
+                None
+            }
+        },
+    };
+    let old_root = held.as_ref().map(|_| old_root);
+    carry_renamed(root, old_dir, app_name, old_name, old_root, old_app_dir)
 }
 
 /// Holds `root\move.lock` open without sharing, so one process of the
@@ -165,17 +197,20 @@ fn lock(root: &Path) -> io::Result<fs::File> {
 /// move. It comes from `old_root\config`, the old app's folder in
 /// %ProgramData%, or else from the old app's folder in the LocalService
 /// profile, `old_app_dir`, into `old_dir`, which the move takes next. A
-/// service that has its config in `root` already takes nothing.
+/// service that has its config in `root` already takes nothing, unless the
+/// one in `old_root` is newer: the old app was installed again since.
 pub(super) fn carry_renamed(
     root: &Path,
     old_dir: &Path,
     app_name: &str,
     old_name: &str,
-    old_root: &Path,
+    old_root: Option<&Path>,
     old_app_dir: &Path,
 ) -> io::Result<bool> {
-    let old_config = old_root.join(CONFIG);
-    if app_rename::has_config(&old_config, old_name) {
+    if let Some(old_config) = old_root
+        .map(|old_root| old_root.join(CONFIG))
+        .filter(|old_config| app_rename::has_config(old_config, old_name))
+    {
         return app_rename::carry_over(&old_config, &root.join(CONFIG), old_name, app_name);
     }
     if root.join(CONFIG).is_dir() {
@@ -266,8 +301,9 @@ mod secure {
                 AclSizeInformation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
                 ACCESS_ALLOWED_ACE, ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACE_HEADER,
                 ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-                FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, HANDLE,
-                OWNER_SECURITY_INFORMATION, PACL, PSECURITY_DESCRIPTOR, PSID, READ_CONTROL,
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, HANDLE, OWNER_SECURITY_INFORMATION, PACL, PSECURITY_DESCRIPTOR,
+                PSID, READ_CONTROL,
             },
         },
     };
@@ -306,28 +342,79 @@ mod secure {
                         root.display(),
                         aside.display()
                     );
-                    note(log::Level::Warn, message.clone());
-                    fs::rename(root, &aside)?;
-                    // An administrator sees it in the Application log too
-                    if !crate::platform::windows::write_application_event(
-                        &name, true, 1, &message,
-                    ) {
-                        note(
-                            log::Level::Error,
-                            "Could not write the move aside to the Application log".to_owned(),
-                        );
-                    }
+                    // Not in time: again at the next start
+                    let from = root.to_owned();
+                    in_time(move || fs::rename(from, aside))?;
+                    warn_administrators(&name, message);
                 }
             }
         }
         Err(io::Error::other("another account keeps making the folder"))
     }
 
+    /// Writes `message` to the service's log and, for an administrator, to
+    /// the Application log.
+    pub(super) fn warn_administrators(app_name: &str, message: String) {
+        let written =
+            crate::platform::windows::write_application_event(app_name, true, 1, &message);
+        note(log::Level::Warn, message);
+        if !written {
+            note(
+                log::Level::Error,
+                "Could not write that to the Application log".to_owned(),
+            );
+        }
+    }
+
+    /// Opens `root`, its config folder and everything in that, and fails
+    /// when one of them is not SYSTEM's and Administrators' alone or is a
+    /// link. While the handles are open, nothing in it can be renamed,
+    /// removed or replaced.
+    pub(super) fn hold_config(root: &Path) -> io::Result<Vec<Handle>> {
+        look(root)?;
+        let mut tries = 1;
+        loop {
+            let mut held = Vec::new();
+            match hold(root, false, &mut held) {
+                // Another program has a file open for a moment
+                Err(err) if err.raw_os_error().is_some() && tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                done => return done.map(|_| held),
+            }
+        }
+    }
+
+    /// Adds `path` to `held`, and what is in it: of the service's folder
+    /// only the config folder, `whole` for everything.
+    fn hold(path: &Path, whole: bool, held: &mut Vec<Handle>) -> io::Result<()> {
+        let (handle, is_dir) = open_protected(
+            path,
+            READ_CONTROL | FILE_READ_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
+        held.push(handle);
+        if !whole {
+            let config = path.join(CONFIG);
+            return match fs::symlink_metadata(&config) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                _ => hold(&config, true, held),
+            };
+        }
+        if is_dir {
+            for entry in fs::read_dir(path)? {
+                hold(&entry?.path(), true, held)?;
+            }
+        }
+        Ok(())
+    }
+
     fn wide(path: &Path) -> Vec<u16> {
         OsStr::new(path).encode_wide().chain(Some(0)).collect()
     }
 
-    struct Handle(HANDLE);
+    pub(super) struct Handle(HANDLE);
 
     impl Drop for Handle {
         fn drop(&mut self) {
@@ -372,15 +459,48 @@ mod secure {
         Ok(())
     }
 
-    /// Whether `root` is a folder, not a reparse point, owned by SYSTEM or
-    /// Administrators, whose DACL lets no one else in. Read through one
-    /// handle that does not follow reparse points.
+    /// Whether `root` is a folder of SYSTEM or Administrators that lets no
+    /// one else in.
     fn is_protected_dir(root: &Path) -> bool {
+        look(root).is_ok()
+    }
+
+    /// Whether `root` is one, or why not. Shares everything, so a program that
+    /// uses the folder does not delay it.
+    fn look(root: &Path) -> io::Result<()> {
+        if !fs::symlink_metadata(root)?.is_dir() {
+            return Err(io::Error::other(format!("{} is not a folder", root.display())));
+        }
+        let root = root.to_owned();
+        in_time(move || {
+            let shared = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+            match open_protected(&root, READ_CONTROL, shared)? {
+                (_, true) => Ok(()),
+                _ => Err(io::Error::other(format!("{} is not a folder", root.display()))),
+            }
+        })
+    }
+
+    /// Runs `step`, which can wait for a program that uses the same file or
+    /// folder. The service goes on without it after two seconds.
+    fn in_time(step: impl FnOnce() -> io::Result<()> + Send + 'static) -> io::Result<()> {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(step()));
+        result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+    }
+
+    /// Opens `path`, a file or folder but not a reparse point, owned by
+    /// SYSTEM or Administrators, whose DACL lets no one else in, and says
+    /// whether it is a folder. Checked through the handle it returns, which
+    /// does not follow reparse points.
+    fn open_protected(path: &Path, access: DWORD, share: DWORD) -> io::Result<(Handle, bool)> {
         let handle = unsafe {
             CreateFileW(
-                wide(root).as_ptr(),
-                READ_CONTROL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                wide(path).as_ptr(),
+                access,
+                share,
                 ptr::null_mut(),
                 OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -388,17 +508,15 @@ mod secure {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return false;
+            return Err(io::Error::last_os_error());
         }
         let handle = Handle(handle);
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { mem::zeroed() };
         if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
-            return false;
+            return Err(io::Error::last_os_error());
         }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-        {
-            return false;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other(format!("{} is a link", path.display())));
         }
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: PACL = ptr::null_mut();
@@ -416,10 +534,17 @@ mod secure {
             )
         };
         if rc != ERROR_SUCCESS {
-            return false;
+            return Err(io::Error::from_raw_os_error(rc as i32));
         }
         let _descriptor = Local(descriptor);
-        is_system_or_admins(owner) && dacl_lets_only_system_and_admins_in(dacl)
+        if !is_system_or_admins(owner) || !dacl_lets_only_system_and_admins_in(dacl) {
+            return Err(io::Error::other(format!(
+                "{} is open to other accounts than SYSTEM and Administrators",
+                path.display()
+            )));
+        }
+        let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        Ok((handle, is_dir))
     }
 
     fn is_system_or_admins(sid: PSID) -> bool {
@@ -636,7 +761,7 @@ mod tests {
                 &self.old_dir(),
                 Self::NEW,
                 Self::OLD,
-                &self.program_data.join(Self::OLD),
+                Some(&self.program_data.join(Self::OLD)),
                 &self.roaming.join(Self::OLD).join(CONFIG),
             )
             .unwrap();
@@ -706,6 +831,228 @@ mod tests {
         }
         assert_eq!(Renamed::id(&r.start()), "id-own");
         assert!(!r.old_dir().exists(), "the LocalService copy was made");
+    }
+
+    #[cfg(windows)]
+    impl Renamed {
+        /// [`Renamed::start`] as `prepare` does it.
+        fn start_checked(&self) -> PathBuf {
+            carry_protected(
+                &self.root(),
+                &self.old_dir(),
+                Self::NEW,
+                Self::OLD,
+                &self.program_data.join(Self::OLD),
+                &self.roaming.join(Self::OLD).join(CONFIG),
+            )
+            .unwrap();
+            move_config(&self.old_dir(), &self.root()).unwrap()
+        }
+
+        fn icacls(path: &Path, args: &[&str]) {
+            let done = std::process::Command::new("icacls").arg(path).args(args).output();
+            let done = done.unwrap();
+            assert!(done.status.success(), "{:?}", done);
+        }
+    }
+
+    /// Runs without administrator rights too.
+    #[cfg(windows)]
+    #[test]
+    fn a_renamed_service_prefers_the_system_s_config() {
+        let r = Renamed::new("renamed-open");
+        Renamed::write_config(&r.program_data.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-pd");
+        Renamed::write_config(&r.roaming.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-ls");
+        assert_eq!(Renamed::id(&r.start_checked()), "id-ls");
+        // The same with a config of its own
+        let hour_ago = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+        );
+        for file in ["", "2"] {
+            let path = r.root().join(CONFIG).join(format!("{}{file}.toml", Renamed::NEW));
+            filetime::set_file_mtime(&path, hour_ago).unwrap();
+        }
+        assert_eq!(Renamed::id(&r.start_checked()), "id-ls");
+    }
+
+    /// Needs administrator rights, which CI has: only then does what the
+    /// test makes belong to Administrators, as the service's own does.
+    #[cfg(windows)]
+    #[test]
+    fn a_renamed_service_takes_the_config_of_the_system_s_folder() {
+        let elevated = std::process::Command::new("net").arg("session").output();
+        if !elevated.map_or(false, |done| done.status.success()) {
+            eprintln!("skipped: no administrator rights");
+            return;
+        }
+        // The folder as the app made it, then with other rights
+        const USERS: &[&str] = &["/grant", "*S-1-5-32-545:(M)"];
+        const OWNER: &[&str] = &["/setowner", "*S-1-5-32-545"];
+        let peer = r"config\peers\123.toml";
+        for (changed, args) in [
+            (None, USERS),
+            (Some(""), USERS),
+            (Some(""), OWNER),
+            (Some("config"), USERS),
+            (Some(r"config\NeoDesk Client2.toml"), USERS),
+            (Some(r"config\NeoDesk Client2.toml"), OWNER),
+            (Some(r"config\peers"), USERS),
+            (Some(peer), USERS),
+        ] {
+            let r = Renamed::new("renamed-closed");
+            let old = r.program_data.join(Renamed::OLD);
+            secure::make_root(&old).unwrap();
+            Renamed::write_config(&old.join(CONFIG), Renamed::OLD, "id-pd");
+            fs::create_dir(old.join(CONFIG).join("peers")).unwrap();
+            fs::write(old.join(peer), b"peer").unwrap();
+            Renamed::icacls(&old, &["/setowner", "*S-1-5-32-544", "/T"]);
+            Renamed::write_config(&r.roaming.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-ls");
+            if let Some(changed) = changed {
+                Renamed::icacls(&old.join(changed), args);
+            }
+            let id = Renamed::id(&r.start_checked());
+            assert_eq!(id, if changed.is_none() { "id-pd" } else { "id-ls" }, "{changed:?} {args:?}");
+        }
+
+        // A config folder that is a link
+        let r = Renamed::new("renamed-linked");
+        let old = r.program_data.join(Renamed::OLD);
+        let elsewhere = r.base.join("elsewhere");
+        secure::make_root(&old).unwrap();
+        secure::make_root(&elsewhere).unwrap();
+        Renamed::write_config(&elsewhere, Renamed::OLD, "id-pd");
+        Renamed::write_config(&r.roaming.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-ls");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([old.join(CONFIG), elsewhere])
+            .output();
+        assert!(made.unwrap().status.success());
+        assert_eq!(Renamed::id(&r.start_checked()), "id-ls");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_old_config_stays_in_place_while_it_is_copied() {
+        let elevated = std::process::Command::new("net").arg("session").output();
+        if !elevated.map_or(false, |done| done.status.success()) {
+            eprintln!("skipped: no administrator rights");
+            return;
+        }
+        let r = Renamed::new("renamed-held");
+        let old = r.program_data.join(Renamed::OLD);
+        let config = old.join(CONFIG);
+        secure::make_root(&old).unwrap();
+        Renamed::write_config(&config, Renamed::OLD, "id-pd");
+        Renamed::icacls(&old, &["/setowner", "*S-1-5-32-544", "/T"]);
+        let held = secure::hold_config(&old).unwrap();
+        let aside = r.base.join("aside");
+        for path in [&old, &config, &config.join("NeoDesk Client.toml")] {
+            assert!(fs::rename(path, &aside).is_err(), "{} moved", path.display());
+        }
+        drop(held);
+        fs::rename(&old, &aside).unwrap();
+    }
+
+    /// Opens `path` the way a program does that wants to hear before another
+    /// one uses it (an oplock), for as long as the file is open.
+    #[cfg(windows)]
+    fn in_use(path: &Path) -> fs::File {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                file: *mut std::ffi::c_void,
+                code: u32,
+                input: *const u32,
+                input_size: u32,
+                output: *mut u32,
+                output_size: u32,
+                returned: *mut u32,
+                overlapped: *mut usize,
+            ) -> i32;
+        }
+        const REQUEST_BATCH: u32 = 0x0009_0008;
+        const REQUEST: u32 = 0x0009_0240;
+        const PENDING: i32 = 997;
+        let folder = path.is_dir();
+        // Backup semantics and overlapped; for a folder the right to delete
+        let used = fs::OpenOptions::new()
+            .access_mode(0x8000_0000 | if folder { 0x0001_0000 } else { 0 })
+            .share_mode(7)
+            .custom_flags(0x4200_0000)
+            .open(path)
+            .unwrap();
+        // Version 1, 12 bytes; caches reads and the handle; a request
+        let input = [0x000C_0001u32, 3, 1];
+        // Windows writes to both when the request ends: they stay
+        let output = Box::leak(Box::new([0u32; 6]));
+        let overlapped = Box::leak(Box::new([0usize; 4]));
+        let (code, input_size, output_size) =
+            if folder { (REQUEST, 12, 24) } else { (REQUEST_BATCH, 0, 0) };
+        let asked = unsafe {
+            DeviceIoControl(
+                used.as_raw_handle() as _,
+                code,
+                input.as_ptr(),
+                input_size,
+                output.as_mut_ptr(),
+                output_size,
+                std::ptr::null_mut(),
+                overlapped.as_mut_ptr(),
+            )
+        };
+        let error = io::Error::last_os_error().raw_os_error();
+        assert!(asked == 0 && error == Some(PENDING), "{:?}", error);
+        used
+    }
+
+    /// What `start` gives within five seconds while `path` is in use.
+    #[cfg(windows)]
+    fn while_in_use<T: Send>(path: &Path, start: impl FnOnce() -> T + Send) -> Option<T> {
+        let used = in_use(path);
+        let (done, started) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || done.send(start()).ok());
+            let result = started.recv_timeout(std::time::Duration::from_secs(5)).ok();
+            drop(used);
+            result
+        })
+    }
+
+    /// Runs without administrator rights too.
+    #[cfg(windows)]
+    #[test]
+    fn a_renamed_service_starts_at_once_while_a_program_uses_the_old_folder() {
+        for folder in [true, false] {
+            let r = Renamed::new("renamed-used");
+            let old = r.program_data.join(Renamed::OLD);
+            if folder {
+                Renamed::write_config(&old.join(CONFIG), Renamed::OLD, "id-pd");
+            } else {
+                fs::write(&old, b"a file").unwrap();
+            }
+            Renamed::write_config(&r.roaming.join(Renamed::OLD).join(CONFIG), Renamed::OLD, "id-ls");
+            let id = while_in_use(&old, || Renamed::id(&r.start_checked()));
+            assert_eq!(id.as_deref(), Some("id-ls"), "folder: {folder}");
+        }
+    }
+
+    /// Runs without administrator rights too.
+    #[cfg(windows)]
+    #[test]
+    fn the_service_goes_on_while_a_program_uses_its_folder() {
+        for folder in [true, false] {
+            let base = tests_dir("root-used");
+            let root = base.join("root");
+            if folder {
+                fs::create_dir(&root).unwrap();
+            } else {
+                fs::write(&root, b"a file").unwrap();
+            }
+            let made = while_in_use(&root, || secure::make_root(&root).map_err(|err| err.kind()));
+            assert_eq!(made, Some(Err(io::ErrorKind::TimedOut)), "folder: {folder}");
+            fs::remove_dir_all(&base).ok();
+        }
     }
 
     #[cfg(unix)]
