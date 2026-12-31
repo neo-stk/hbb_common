@@ -449,6 +449,15 @@ pub struct TransferJob {
     /// Why the first file that couldn't take its name failed.
     #[serde(skip)]
     save_error: std::sync::OnceLock<String>,
+    /// Data protection (neodeskapp/neodesk#1464): the file indices a policy
+    /// blocks on a send. The read job skips them with a notice instead of
+    /// reading them, so not a byte of a blocked file leaves, the caller is told
+    /// which were left out, and the rest of a folder still go.
+    #[serde(skip)]
+    dlp_blocked: std::collections::HashSet<i32>,
+    /// The notice shown for each file [`dlp_blocked`] leaves out.
+    #[serde(skip)]
+    dlp_block_message: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -626,6 +635,14 @@ impl TransferJob {
     pub fn with_files(mut self, files: Vec<FileEntry>) -> ResultType<Self> {
         self.set_files(files)?;
         Ok(self)
+    }
+
+    /// Data protection (neodeskapp/neodesk#1464): marks the file indices a policy
+    /// blocks on this send, with the notice shown for each. The read job then
+    /// skips them (`skip_unreadable_files`) instead of reading them.
+    pub fn set_dlp_blocked(&mut self, blocked: std::collections::HashSet<i32>, message: String) {
+        self.dlp_blocked = blocked;
+        self.dlp_block_message = message;
     }
 
     pub fn new_read(
@@ -977,6 +994,13 @@ impl TransferJob {
             return skipped;
         }
         while let Some(entry) = self.files.get(self.file_num as usize) {
+            // Data protection (#1464): a file a policy blocks is skipped with its
+            // notice, never opened, so not a byte of it is read.
+            if self.dlp_blocked.contains(&self.file_num) {
+                skipped.push((self.file_num, self.dlp_block_message.clone()));
+                self.file_num += 1;
+                continue;
+            }
             match File::open(Self::join(p, &entry.name)).await {
                 Ok(file) => {
                     self.data_stream = Some(DataStream::FileStream(file));
@@ -2158,6 +2182,68 @@ mod tests {
         read.sort();
         assert_eq!(skipped, ["b"]);
         assert_eq!(read, ["a", "c"]);
+    }
+
+    #[tokio::test]
+    async fn data_protection_skips_blocked_files_and_reads_the_rest() {
+        // Data protection (#1464): a folder sent out, with a nested subfolder —
+        // two .exe (blocked) and two .txt (allowed). The read job must skip the
+        // blocked files with the notice, never open them, and read the rest. This
+        // is the real read-job path the gate feeds (process_new_read_job), the
+        // test that catches "the files inside a folder went through".
+        let root = TestTempDir::new("rd_dlp_blocked");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("setup.exe"), "MZ").unwrap();
+        std::fs::write(root.join("notes.txt"), "ok").unwrap();
+        std::fs::write(root.join("sub/deep.exe"), "MZ").unwrap();
+        std::fs::write(root.join("sub/deep.txt"), "ok").unwrap();
+        let mut job = TransferJob::new_read(
+            1,
+            JobType::Generic,
+            String::new(),
+            DataSource::FilePath(root.path.clone()),
+            0,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        // Mark the .exe entries blocked, by their index in the job's own listing.
+        let blocked: std::collections::HashSet<i32> = job
+            .files()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.name.ends_with(".exe"))
+            .map(|(i, _)| i as i32)
+            .collect();
+        assert_eq!(blocked.len(), 2, "two .exe files in the folder");
+        let notice = "This file is blocked by your organisation's data protection policy.";
+        job.set_dlp_blocked(blocked, notice.to_string());
+
+        let mut skipped = Vec::new();
+        let mut read = Vec::new();
+        loop {
+            for (file_num, note) in job.skip_unreadable_files().await {
+                skipped.push((job.files()[file_num as usize].name.clone(), note));
+            }
+            match job.read().await.unwrap() {
+                Some(block) if !block.data.is_empty() => {
+                    read.push(job.files()[block.file_num as usize].name.clone());
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        // Both .exe were skipped with the notice (the person sees how many).
+        assert_eq!(skipped.len(), 2, "both blocked files reported: {skipped:?}");
+        assert!(skipped.iter().all(|(_, note)| note == notice));
+        assert!(skipped.iter().any(|(n, _)| n.ends_with("setup.exe")));
+        assert!(skipped.iter().any(|(n, _)| n.ends_with("deep.exe")));
+        // The .txt neighbours were read; not a byte of any .exe was read.
+        read.sort();
+        assert!(read.iter().any(|n| n.ends_with("notes.txt")));
+        assert!(read.iter().any(|n| n.ends_with("deep.txt")));
+        assert!(read.iter().all(|n| !n.ends_with(".exe")), "a blocked file was read: {read:?}");
     }
 
     #[test]
