@@ -237,7 +237,7 @@ impl VerificationMethod {
 }
 
 /// The decision about unattended access that NeoDesk Desktop keeps from
-/// its server's sealed answer (neodeskapp/neodesk#1017): off closes its
+/// its server's sealed answer (neo-stk/neodesk#1017): off closes its
 /// permanent password.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

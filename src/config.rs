@@ -135,7 +135,7 @@ pub struct ProfileSecrets {
     pub permanent_password: Option<(String, String)>,
     /// Secret options by name, see [`SECRET_OPTIONS`].
     pub options: HashMap<String, String>,
-    /// The unlock PIN of the settings (neodeskapp/neodesk#680). Not sent by
+    /// The unlock PIN of the settings (neo-stk/neodesk#680). Not sent by
     /// versions before it.
     #[serde(default)]
     pub unlock_pin: Option<String>,
@@ -228,8 +228,8 @@ lazy_static::lazy_static! {
     pub static ref APP_HOME_DIR: RwLock<String> = Default::default();
 }
 
-pub const LINK_DOCS_HOME: &str = "https://github.com/neodeskapp/neodesk";
-pub const LINK_DOCS_X11_REQUIRED: &str = "https://github.com/neodeskapp/neodesk";
+pub const LINK_DOCS_HOME: &str = "https://github.com/neo-stk/neodesk";
+pub const LINK_DOCS_X11_REQUIRED: &str = "https://github.com/neo-stk/neodesk";
 
 /// Official desktop client product id reported to NeoDesk API (sysinfo / login).
 pub const NEODESK_CLIENT_PRODUCT: &str = "neodesk-desktop";
@@ -244,7 +244,7 @@ pub const LEGACY_URI_SCHEME: &str = "rustdesk";
 pub const UPSTREAM_PROJECT_NAME: &str = "RustDesk";
 pub const UPSTREAM_REPO_URL: &str = "https://github.com/rustdesk/rustdesk";
 /// Source code for this NeoDesk client build (AGPL corresponding source).
-pub const FORK_REPO_URL: &str = "https://github.com/neodeskapp/neodesk-client";
+pub const FORK_REPO_URL: &str = "https://github.com/neo-stk/neodesk-client";
 pub const LICENSE_SPDX: &str = "AGPL-3.0-only";
 
 lazy_static::lazy_static! {
@@ -415,7 +415,7 @@ pub struct Config2 {
     // Trusts whose time is at or before this (ms) no longer count. A real
     // permanent password change or "remove all" sets it to now; a sync takes
     // the later of the two sides' values, so a password set on one side ends
-    // the trusts on both without comparing passwords (neodeskapp/neodesk#1298).
+    // the trusts on both without comparing passwords (neo-stk/neodesk#1298).
     #[serde(default)]
     trusted_floor: i64,
 
@@ -726,7 +726,7 @@ impl Config2 {
         if !Config::holds_secrets() || Config::secrets_in_memory() {
             // A copy an older version stored stays in the file until the
             // holder took it, the unlock PIN too: the holder checks it
-            // (neodeskapp/neodesk#439, #680)
+            // (neo-stk/neodesk#439, #680)
             remove_secret_options(&mut config.options);
             config.unlock_pin.clear();
         }
@@ -758,7 +758,7 @@ impl Config2 {
         if !holder {
             // A process that does not hold the secrets stores no unlock PIN;
             // a copy an older version stored stays as it is
-            // (neodeskapp/neodesk#680)
+            // (neo-stk/neodesk#680)
             config.unlock_pin = stored.unlock_pin.clone();
             // The file's secret options stay as they are (L442)
             keep_secret_options(&mut config.options, &stored.options);
@@ -814,7 +814,7 @@ impl Config2 {
     /// secret options and the unlock PIN: they never leave the process that
     /// holds them over IPC (L442). The holder checks a PIN itself, so a
     /// process that reads the PIN can't unlock the settings with it
-    /// (neodeskapp/neodesk#439).
+    /// (neo-stk/neodesk#439).
     pub fn get_for_other_process() -> Config2 {
         let mut config = Self::get();
         remove_secret_options(&mut config.options);
@@ -1063,7 +1063,7 @@ fn existing_owner(path: &Path) -> Option<(u32, u32)> {
 /// root process with the person's HOME (`sudo` on macOS) that stores
 /// their settings first made the app's folder root's, and the person's
 /// own processes could neither read their settings nor write anything
-/// there (neodeskapp/neodesk#846).
+/// there (neo-stk/neodesk#846).
 #[cfg(not(windows))]
 pub fn create_folders_for(dir: &Path, owner: Option<(u32, u32)>) -> std::io::Result<()> {
     create_folders_with(dir, owner, |folder, uid, gid| give_created(folder, true, uid, gid))
@@ -1845,7 +1845,7 @@ impl Config {
             let mut config2 = CONFIG2.write().unwrap();
             remove_secret_options(&mut config2.options);
             // The holder keeps the unlock PIN and checks it
-            // (neodeskapp/neodesk#439); a copy an older version stored here
+            // (neo-stk/neodesk#439); a copy an older version stored here
             // stays in the file until the holder took it (#680)
             config2.unlock_pin.clear();
         }
@@ -2154,7 +2154,7 @@ impl Config {
 
     /// Takes an unlock PIN handed over like [`Config::adopt_key_pair_if_none`]:
     /// only when this process holds the secrets, the PIN is not turned off
-    /// and this process has none (neodeskapp/neodesk#680).
+    /// and this process has none (neo-stk/neodesk#680).
     pub fn adopt_unlock_pin_if_none(pin: &str) -> bool {
         if !Self::holds_secrets()
             || Self::secrets_in_memory()
@@ -2199,7 +2199,7 @@ impl Config {
     /// Puts this process's ID, stored permanent password and salt into
     /// `sent`, and its unlock PIN and proxy into `sent2`, in place of what
     /// another process sent: the settings of a config that need the rights
-    /// of Unlock (neodeskapp/neodesk#542). True when the config sent had
+    /// of Unlock (neo-stk/neodesk#542). True when the config sent had
     /// another value for any of them.
     pub fn keep_locked_fields(sent: &mut Config, sent2: &mut Config2) -> bool {
         let mut kept = false;
@@ -2247,7 +2247,7 @@ impl Config {
     /// app that changed the password without raising the floor — the service
     /// raises the floor itself, so the change still ends every trust. A newer
     /// app's later floor came with it and is kept, so a trust given after the
-    /// change survives (neodeskapp/neodesk#1298).
+    /// change survives (neo-stk/neodesk#1298).
     pub fn set_from_user_server_at_service(config: Config, config2: Config2) -> bool {
         let own_floor = CONFIG2.read().unwrap().trusted_floor;
         let before = Self::get_local_permanent_password_storage_and_salt();
@@ -2754,7 +2754,7 @@ impl Config {
     }
 
     /// Sets the unlock PIN in the process that holds the device's secrets;
-    /// another process keeps none (neodeskapp/neodesk#439).
+    /// another process keeps none (neo-stk/neodesk#439).
     pub fn set_unlock_pin(pin: &str) {
         if Self::is_disable_unlock_pin() || !Self::holds_secrets() {
             return;
@@ -2890,7 +2890,7 @@ impl Config {
     /// The stored trust key for caller `id` that equals `key`, when a valid
     /// entry has it; None otherwise. The login checks the key the caller sent
     /// is one this device trusts for that id, which lets several accounts on
-    /// one computer each prove with their own key (neodeskapp/neodesk#1298).
+    /// one computer each prove with their own key (neo-stk/neodesk#1298).
     pub fn trusted_device_key_match(id: &str, key: &[u8]) -> Option<Bytes> {
         if key.is_empty() {
             return None;
@@ -4175,7 +4175,7 @@ impl Group {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct TrustedDevice {
-    /// The caller's trust public key (Ed25519), v2 (neodeskapp/neodesk#1298).
+    /// The caller's trust public key (Ed25519), v2 (neo-stk/neodesk#1298).
     /// A login proves a trusted device with a signature this key checks, so
     /// the ID, name and platform below are for the list only, not proof. An
     /// entry from v1 has no key and so is dropped on the first read.
@@ -4816,7 +4816,7 @@ impl Status {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// Trusted devices v2 (neodeskapp/neodesk#1298): an entry counts only with
+    /// Trusted devices v2 (neo-stk/neodesk#1298): an entry counts only with
     /// a key and inside 90 days. A v1 entry (no key) and an expired one do not,
     /// and removing by key takes an entry out.
     #[test]
@@ -6568,7 +6568,7 @@ pub(crate) mod tests {
     // The unlock PIN stays with the process that holds the device's
     // secrets, which checks it: the person's processes never get it over
     // IPC and keep no copy, so none of them can read it and unlock the
-    // settings with it (neodeskapp/neodesk#439)
+    // settings with it (neo-stk/neodesk#439)
     #[test]
     fn test_the_unlock_pin_stays_with_the_holder() {
         let _guard = config_state_test_lock();
@@ -6604,7 +6604,7 @@ pub(crate) mod tests {
 
         // A copy an older version left in the person's profile is not
         // kept in memory; it stays in the file until the holder took it
-        // (neodeskapp/neodesk#680)
+        // (neo-stk/neodesk#680)
         let mut stored = Config2::default();
         stored.unlock_pin = "4321".to_owned();
         Config::store_(&stored, "2");
@@ -6637,7 +6637,7 @@ pub(crate) mod tests {
     // settings file: 1.5.0's root service never ran. The person's session
     // host hands it to the root service with the key, which takes it when
     // it has none, and only then does it leave the file
-    // (neodeskapp/neodesk#680)
+    // (neo-stk/neodesk#680)
     #[test]
     fn test_an_unlock_pin_in_the_profile_reaches_a_holder_without_one() {
         let _guard = config_state_test_lock();
@@ -6694,7 +6694,7 @@ pub(crate) mod tests {
 
     // What the root service on Linux and macOS keeps of a config the
     // person's processes send it, without the rights of Unlock
-    // (neodeskapp/neodesk#542)
+    // (neo-stk/neodesk#542)
     #[test]
     fn test_the_locked_fields_stay_as_this_process_has_them() {
         let _guard = config_state_test_lock();

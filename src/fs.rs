@@ -449,7 +449,7 @@ pub struct TransferJob {
     /// Why the first file that couldn't take its name failed.
     #[serde(skip)]
     save_error: std::sync::OnceLock<String>,
-    /// Data protection (neodeskapp/neodesk#1464): the file indices a policy
+    /// Data protection (neo-stk/neodesk#1464): the file indices a policy
     /// blocks on a send. The read job skips them with a notice instead of
     /// reading them, so not a byte of a blocked file leaves, the caller is told
     /// which were left out, and the rest of a folder still go.
@@ -637,7 +637,7 @@ impl TransferJob {
         Ok(self)
     }
 
-    /// Data protection (neodeskapp/neodesk#1464): marks the file indices a policy
+    /// Data protection (neo-stk/neodesk#1464): marks the file indices a policy
     /// blocks on this send, with the notice shown for each. The read job then
     /// skips them (`skip_unreadable_files`) instead of reading them.
     pub fn set_dlp_blocked(&mut self, blocked: std::collections::HashSet<i32>, message: String) {
