@@ -531,7 +531,7 @@ fn the_password_change_never_carries_a_value() {
     assert!(!l.contains_key("neodesk.change.new"));
 }
 
-/// neodeskapp/neodesk#1017: an administrator's clear of the server's
+/// neo-stk/neodesk#1017: an administrator's clear of the server's
 /// decision is written as the removal of the setting server_decision, with
 /// the value before and nothing after.
 #[test]
