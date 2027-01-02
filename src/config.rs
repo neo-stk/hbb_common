@@ -741,6 +741,7 @@ impl Config2 {
     }
 
     fn store(&self) {
+        let _turn = SettingsTurn::take(&Self::file());
         let mut config = self.clone();
         let stored = Config::load_::<Config2>("2");
         if let Some(mut socks) = config.socks {
@@ -878,6 +879,7 @@ where
     if !meta.is_file() {
         return false;
     }
+    let _turn = SettingsTurn::take(&path);
     let mut stored = load_path::<T>(path.clone());
     if !strip(&mut stored) {
         return false;
@@ -925,6 +927,84 @@ pub fn load_path<T: serde::Serialize + serde::de::DeserializeOwned + Default + s
         }
     };
     cfg
+}
+
+/// This process's turn to change a settings file. Several processes of a
+/// client keep the same one: the service, a join, the command line. Each
+/// takes over what another stored and writes the whole file, and what one
+/// writes between those two steps of another would be lost, such as the key
+/// of a computer that joins while its service starts.
+///
+/// The lock is on the folder, so it leaves no file behind, and it ends with
+/// the process. It is held for milliseconds, on a busy computer longer. Nobody
+/// waits for it for ever: a process that hangs must not stop the others.
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+pub struct SettingsTurn {
+    _folder: Option<fs::File>,
+    outermost: bool,
+}
+
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+thread_local! {
+    static HAS_SETTINGS_TURN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+impl SettingsTurn {
+    const LONGEST_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+    /// Waits for the turn to change `file`, a settings file of this client.
+    /// It ends when the answer is dropped.
+    pub fn take(file: &Path) -> Self {
+        // Storing can ask for the key, which takes a turn itself
+        let outermost = !HAS_SETTINGS_TURN.with(|has| has.replace(true));
+        Self {
+            _folder: if outermost { Self::lock(file) } else { None },
+            outermost,
+        }
+    }
+
+    fn lock(file: &Path) -> Option<fs::File> {
+        use std::os::unix::io::AsRawFd;
+        let folder = file.parent()?;
+        if !folder.exists() {
+            create_folders_for(folder, owner_to_keep(file)).ok()?;
+        }
+        let folder = fs::File::open(folder).ok()?;
+        let begin = Instant::now();
+        loop {
+            if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Some(folder);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock || begin.elapsed() >= Self::LONGEST_WAIT
+            {
+                log::warn!("Stores the settings without waiting for other processes: {err}");
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+impl Drop for SettingsTurn {
+    fn drop(&mut self) {
+        if self.outermost {
+            HAS_SETTINGS_TURN.with(|has| has.set(false));
+        }
+    }
+}
+
+/// Windows and the mobile apps have one process that stores the secrets.
+#[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+pub struct SettingsTurn;
+
+#[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+impl SettingsTurn {
+    pub fn take(_file: &Path) -> Self {
+        Self
+    }
 }
 
 #[inline]
@@ -1208,6 +1288,7 @@ impl Config {
     }
 
     fn store(&self) {
+        let _turn = SettingsTurn::take(&Self::file());
         let mut config = self.clone();
         if Self::holds_secrets() && !Self::secrets_in_memory() {
             Self::prepare_config_for_store(&mut config);
@@ -1267,6 +1348,7 @@ impl Config {
         if config.is_empty() {
             return ProfileImport::Empty;
         }
+        let _turn = SettingsTurn::take(&Config::file());
         if !Config::load_::<Config>("").key_pair.0.is_empty() {
             return ProfileImport::KeptServiceConfig;
         }
@@ -1684,13 +1766,20 @@ impl Config {
     pub fn get_key_pair() -> KeyPair {
         // lock here to make sure no gen_keypair more than once
         // no use of CONFIG directly here to ensure no recursive calling in Config::load because of password dec which calling this function
-        let mut lock = KEY_PAIR.lock().unwrap();
-        if let Some(p) = lock.as_ref() {
+        if let Some(p) = KEY_PAIR.lock().unwrap().as_ref() {
             return p.clone();
         }
         if !Self::holds_secrets() || Self::secrets_in_memory() {
             // The installed desktop waits for the key from the root service.
             return Default::default();
+        }
+        // Before KEY_PAIR: who stores has the turn and can ask for the key.
+        // Another process that needs the key of a new computer waits until
+        // this one is in the file, and takes it from there.
+        let _turn = SettingsTurn::take(&Self::file());
+        let mut lock = KEY_PAIR.lock().unwrap();
+        if let Some(p) = lock.as_ref() {
+            return p.clone();
         }
         let mut config = Config::load_::<Config>("");
         if config.key_pair.0.is_empty() {
@@ -1698,11 +1787,14 @@ impl Config {
             let (pk, sk) = sign::gen_keypair();
             let key_pair = (sk.0.to_vec(), pk.0.into());
             config.key_pair = key_pair.clone();
+            // No server has confirmed this key yet: register it instead
+            // of sending heartbeats for the key the server holds.
+            config.key_confirmed = false;
+            config.keys_confirmed = Default::default();
+            Config::store_(&config, "");
             std::thread::spawn(|| {
                 let mut config = CONFIG.write().unwrap();
                 config.key_pair = key_pair;
-                // No server has confirmed this key yet: register it instead
-                // of sending heartbeats for the key the server holds.
                 config.key_confirmed = false;
                 config.keys_confirmed = Default::default();
                 config.store();
@@ -1860,7 +1952,9 @@ impl Config {
             return None;
         }
         // Another process of this client may have made one since
-        text = Config::load_::<Config>("").packet_key;
+        let turn = SettingsTurn::take(&Self::file());
+        let mut stored_config = Config::load_::<Config>("");
+        text = stored_config.packet_key.clone();
         let key = match read(&text) {
             Some(key) => key,
             None => {
@@ -1869,6 +1963,8 @@ impl Config {
                 match key {
                     Ok((stored, key)) => {
                         text = stored;
+                        stored_config.packet_key = text.clone();
+                        Config::store_(&stored_config, "");
                         read(&text).unwrap_or_else(|| Arc::new(key))
                     }
                     Err(err) => {
@@ -1878,6 +1974,8 @@ impl Config {
                 }
             }
         };
+        // Before CONFIG: who stores holds it and waits for the turn
+        drop(turn);
         let mut config = CONFIG.write().unwrap();
         config.packet_key = text;
         config.store();
@@ -6000,6 +6098,86 @@ pub(crate) mod tests {
         let stored = Config::load_::<Config>("");
         assert_eq!(stored.key_pair, joined.key_pair);
         assert!(stored.key_confirmed);
+    }
+
+    // Two processes of a client at the same time, such as the service of a
+    // new computer that starts while a join makes its key: what one writes
+    // must not fall between the other's reading and writing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_process_waits_while_another_one_changes_the_settings() {
+        let _guard = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _key_guard = KeyPairCacheGuard::new();
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let while_another_makes_the_key = |this: fn() -> KeyPair| {
+            Config::store_(&Config::default(), "");
+            let turn = SettingsTurn::take(&Config::file());
+            let this = std::thread::spawn(this);
+            std::thread::sleep(Duration::from_millis(200));
+            let mut joined = Config::default();
+            joined.key_pair = test_key_pair();
+            Config::store_(&joined, "");
+            drop(turn);
+            (this.join().unwrap(), joined.key_pair)
+        };
+
+        let (_, made) = while_another_makes_the_key(|| {
+            Config::set_key_confirmed(true);
+            Default::default()
+        });
+        let stored = Config::load_::<Config>("");
+        assert!(stored.key_pair == made, "the other process's key is lost");
+        assert!(stored.key_confirmed, "what this process stored is lost");
+
+        let (taken, made) = while_another_makes_the_key(Config::get_key_pair);
+        assert!(taken == made, "this process made a key of its own");
+        assert!(stored_key_pair() == made);
+    }
+
+    // The same for the other file: a process without the secrets keeps the
+    // ones that are in it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_secret_another_process_stores_stays_in_the_second_file() {
+        let _guard = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config2::file());
+        let _key_guard = KeyPairCacheGuard::new();
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        let _state2 = Config2StateGuard::new(Config2::default());
+        let _holder = SecretsHolderGuard;
+        Config::set_holds_secrets(false);
+        Config::store_(&Config2::default(), "2");
+
+        let turn = SettingsTurn::take(&Config2::file());
+        let this =
+            std::thread::spawn(|| Config::set_option("hide-tray".to_owned(), "Y".to_owned()));
+        std::thread::sleep(Duration::from_millis(200));
+        let mut of_holder = Config2::default();
+        of_holder.unlock_pin = "the holder's".to_owned();
+        Config::store_(&of_holder, "2");
+        drop(turn);
+        this.join().unwrap();
+
+        let stored = Config::load_::<Config2>("2");
+        assert_eq!(stored.unlock_pin, of_holder.unlock_pin);
+        assert_eq!(stored.options.get("hide-tray").map(String::as_str), Some("Y"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_process_that_hangs_does_not_stop_the_others() {
+        let _guard = config_state_test_lock();
+        let _file_guard = ConfigFileRestoreGuard::new(Config::file());
+        let _state_guard = ConfigStateTestGuard::new(Config::default(), HashMap::new());
+        Config::store_(&Config::default(), "");
+        let _turn = SettingsTurn::take(&Config::file());
+        let begin = Instant::now();
+        std::thread::spawn(|| Config::set_key_confirmed(true))
+            .join()
+            .unwrap();
+        assert!(begin.elapsed() < Duration::from_secs(5));
+        assert!(Config::load_::<Config>("").key_confirmed);
     }
 
     // A key pair made now is not the key any server confirmed, so the
